@@ -55,10 +55,12 @@ async fn a_turn_goes_over_tls_with_the_alpn_list_this_crate_offers() {
     }
 
     let heard = Arc::new(Mutex::new(None));
+    let groups = Arc::new(Mutex::new(None));
     let addr = listen(
         leaf.der().clone(),
         leaf_key.serialize_der(),
         Arc::clone(&heard),
+        Arc::clone(&groups),
     )
     .await;
 
@@ -81,27 +83,41 @@ async fn a_turn_goes_over_tls_with_the_alpn_list_this_crate_offers() {
     // config through untouched, so deleting that line loses h2 silently.
     let offered = heard.lock().unwrap().clone().expect("a ClientHello");
     assert_eq!(offered, vec!["h2".to_string(), "http/1.1".to_string()]);
+
+    // **And the key exchange it offered, off the wire** (solid #4004, S2 of
+    // llm-wires#12's read): hybrid post-quantum first, X25519 beside it for a
+    // server without ML-KEM — the bytes of the ClientHello, not the config.
+    let named = groups.lock().unwrap().clone().expect("a ClientHello");
+    assert_eq!(
+        named.first(),
+        Some(&rustls::NamedGroup::X25519MLKEM768),
+        "{named:?}"
+    );
+    assert!(named.contains(&rustls::NamedGroup::X25519), "{named:?}");
 }
 
 /// A rustls listener that answers exactly one request.
 ///
-/// `ring` and the default protocol versions, the same spelling the estate's
-/// own listener uses; ALPN is `http/1.1` alone so the negotiated protocol is
-/// the one the fixture below can read, while the client's full offer is still
-/// recorded off the ClientHello.
+/// aws-lc-rs and the default protocol versions, the provider and spelling
+/// the estate's own listener uses; ALPN is `http/1.1` alone so the negotiated
+/// protocol is the one the fixture below can read, while the client's full
+/// offer, its ALPN and its key exchange groups, is recorded off the
+/// ClientHello.
 async fn listen(
     cert: CertificateDer<'static>,
     key: Vec<u8>,
     heard: Arc<Mutex<Option<Vec<String>>>>,
+    groups: Arc<Mutex<Option<Vec<rustls::NamedGroup>>>>,
 ) -> SocketAddr {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let signing = rustls::crypto::ring::sign::any_supported_type(&PrivateKeyDer::Pkcs8(
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let signing = rustls::crypto::aws_lc_rs::sign::any_supported_type(&PrivateKeyDer::Pkcs8(
         PrivatePkcs8KeyDer::from(key),
     ))
     .unwrap();
     let resolver = Records {
         key: Arc::new(CertifiedKey::new(vec![cert], signing)),
         heard,
+        groups,
     };
 
     let mut config = rustls::ServerConfig::builder_with_provider(provider)
@@ -171,6 +187,7 @@ async fn listen(
 struct Records {
     key: Arc<CertifiedKey>,
     heard: Arc<Mutex<Option<Vec<String>>>>,
+    groups: Arc<Mutex<Option<Vec<rustls::NamedGroup>>>>,
 }
 
 impl ResolvesServerCert for Records {
@@ -184,6 +201,7 @@ impl ResolvesServerCert for Records {
                 })
                 .unwrap_or_default(),
         );
+        *self.groups.lock().unwrap() = Some(hello.named_groups().unwrap_or_default().to_vec());
         Some(Arc::clone(&self.key))
     }
 }

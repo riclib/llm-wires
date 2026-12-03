@@ -292,6 +292,29 @@ a forecast takes an `interval`, and images are data URLs or
 `{content_type, base64}`. Cloudflare's decision model, Clef, would be a
 `Judge` on the same wire and is not here yet.
 
+## TLS: hybrid post-quantum key exchange (0.12)
+
+Every wire reaches its endpoint over rustls on **aws-lc-rs**, with
+`X25519MLKEM768` offered first and X25519, P-256 and P-384 after it, so a
+server without ML-KEM still answers (solid #4004). Up to 0.11 the provider
+was `ring`, always; it has no ML-KEM.
+
+- **Building it** needs aws-lc-sys's toolchain: a C compiler, and cmake on
+  targets where `cc` alone does not build it. `wasm32-unknown-unknown` is not
+  a target.
+- **The provider is the process's, else aws-lc-rs's default.** A program that
+  installs a rustls `CryptoProvider` as its default (`install_default`)
+  chooses the groups every wire offers: a CNSA profile of ML-KEM-1024, say.
+  One that installs a provider with no ML-KEM group gets classical key
+  exchange, and the crate says so once at WARN. `llm_wires::tls_groups()`
+  names the groups a wire offers, in order.
+- **FIPS** needs nothing here: enable `rustls/fips` and install the FIPS
+  provider as the default, and the wires use it.
+- **Semver:** 0.12 because feature unification can change a downstream
+  build. An application that enabled only rustls's `ring` and relied on
+  `ClientConfig::builder()` installing a provider now has both providers on,
+  and that call panics: install one with `install_default` instead.
+
 ## `wire-secret`
 
 A key is a [`Secret`](secret/), not a `String`:
