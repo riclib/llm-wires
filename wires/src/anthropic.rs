@@ -13,11 +13,15 @@
 //! fragments into a complete tool call.
 //!
 //! **Thinking** (solid #3979): a `thinking_delta` streams as
-//! [`crate::Chunk::reasoning`], ahead of the answer; the signed blocks ride
-//! the finish as [`crate::Chunk::thoughts`] and go back, unchanged and first,
-//! on an assistant turn that carries them ([`crate::Message::thoughts`]).
-//! Where the model takes `thinking.display` (4.7 on, whose default is
-//! `omitted`) the request asks for `summarized`, so the reasoning has text.
+//! [`crate::Chunk::reasoning`] as it arrives, between the answer's parts on
+//! a model that interleaves. A turn that carried thinking rides the finish
+//! whole, every block in the order the model wrote it ([`crate::Replay`]),
+//! and goes back verbatim on an assistant turn that carries it, since a
+//! signature is made over the turn as it was. Such a request asks
+//! `prefix_mismatch_behavior: "drop_block"`, under its beta, so a turn the
+//! provider will not take back costs its reasoning rather than a 400. Where
+//! the model takes `thinking.display` (4.7 on, whose default is `omitted`)
+//! the request asks for `summarized`, so the reasoning has text.
 //!
 //! Not here, and deliberately: embeddings (Anthropic has none).
 
@@ -52,6 +56,7 @@ pub(crate) const DEFAULT_MAX_TOKENS: u32 = 16384;
 
 const API_KEY: HeaderName = HeaderName::from_static("x-api-key");
 const VERSION_HEADER: HeaderName = HeaderName::from_static("anthropic-version");
+const BETA_HEADER: HeaderName = HeaderName::from_static("anthropic-beta");
 
 /// A client for one model.
 ///
@@ -97,8 +102,15 @@ impl Anthropic {
 
     /// Send the body. A non-2xx becomes `Error::Api` carrying the **body's**
     /// message, in the one seat both wires share.
+    ///
+    /// A body that needs a beta to be read ([`convert::Request::beta`]) says
+    /// so on this request alone.
     async fn send(&self, body: &convert::Request) -> Result<reqwest::Response> {
-        http::post_json(&self.http, &self.url, body).await
+        let mut headers = reqwest::header::HeaderMap::new();
+        if let Some(beta) = body.beta() {
+            headers.insert(BETA_HEADER, HeaderValue::from_static(beta));
+        }
+        http::post_json_with(&self.http, &self.url, body, headers).await
     }
 }
 

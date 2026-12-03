@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, VecDeque};
 use serde::Deserialize;
 
 use super::convert;
-use crate::{Chunk, ChunkStream, Error, Result, Thought, ToolCall, ToolCallDelta, Usage, sse};
+use crate::{Chunk, ChunkStream, Error, Result, ToolCall, ToolCallDelta, Usage, sse};
 
 /// The body, framed and mapped.
 pub(crate) fn chunks(resp: reqwest::Response) -> ChunkStream {
@@ -31,7 +31,8 @@ pub(crate) fn chunks(resp: reqwest::Response) -> ChunkStream {
         stopped: false,
         pending: VecDeque::new(),
         blocks: BTreeMap::new(),
-        thoughts: BTreeMap::new(),
+        kept: BTreeMap::new(),
+        reasoned: false,
         usage: Usage::default(),
     };
     Box::pin(futures_util::stream::unfold(reader, |mut r| async move {
@@ -73,6 +74,15 @@ pub(crate) fn chunks(resp: reqwest::Response) -> ChunkStream {
     }))
 }
 
+/// A content block other than a tool call, assembling (solid #3979). Kept
+/// exactly as it arrives: a signature is made over the block as it was.
+#[derive(Debug)]
+enum Kept {
+    Thinking { text: String, signature: String },
+    Redacted { data: String },
+    Text(String),
+}
+
 /// One `tool_use` content block, assembling.
 #[derive(Debug, Default)]
 struct ToolBlock {
@@ -99,11 +109,14 @@ struct Reader {
     /// blocks are not in here: their deltas carry their own text and nothing
     /// has to be remembered about them.
     blocks: BTreeMap<u32, ToolBlock>,
-    /// **`thinking` and `redacted_thinking` blocks under construction**, by
-    /// content-block index (solid #3979): their text as `thinking_delta`s
-    /// bring it, their signature from `signature_delta`. Drained, in block
-    /// order, onto the finish chunk, for the caller to send back.
-    thoughts: BTreeMap<u32, Thought>,
+    /// **Every other content block, by its index** (solid #3979): thinking,
+    /// redacted thinking and text, assembled as they stream. With `blocks`
+    /// they are the turn in the order the model wrote it, drained onto the
+    /// finish as its [`crate::Replay`] when it carried thinking.
+    kept: BTreeMap<u32, Kept>,
+    /// Reasoning has been streamed this turn, so the next block's starts
+    /// with a blank line, as a non-streamed answer joins them.
+    reasoned: bool,
     /// What the turn has cost so far. `message_start` reports the input side
     /// before a token of output exists and `message_delta` the output side at
     /// the end, so neither event has the whole of it and the reader keeps the
@@ -148,28 +161,27 @@ impl Reader {
                 match event.content_block.as_ref().map(|b| b.kind.as_str()) {
                     Some("thinking") => {
                         let b = event.content_block.as_ref().expect("matched");
-                        self.thoughts.insert(
+                        self.kept.insert(
                             event.index,
-                            Thought::Thinking {
-                                text: b.thinking.clone(),
+                            Kept::Thinking {
+                                text: String::new(),
                                 signature: b.signature.clone(),
                             },
                         );
-                        if !b.thinking.is_empty() {
-                            self.pending.push_back(Chunk {
-                                reasoning: b.thinking.clone(),
-                                ..Chunk::default()
-                            });
-                        }
+                        self.think(event.index, &b.thinking);
                     }
                     Some("redacted_thinking") => {
                         let b = event.content_block.as_ref().expect("matched");
-                        self.thoughts.insert(
+                        self.kept.insert(
                             event.index,
-                            Thought::Redacted {
+                            Kept::Redacted {
                                 data: b.data.clone(),
                             },
                         );
+                    }
+                    Some("text") => {
+                        let b = event.content_block.as_ref().expect("matched");
+                        self.kept.insert(event.index, Kept::Text(b.text.clone()));
                     }
                     _ => {}
                 }
@@ -198,6 +210,9 @@ impl Reader {
                 };
                 match delta.kind.as_str() {
                     "text_delta" if !delta.text.is_empty() => {
+                        if let Some(Kept::Text(text)) = self.kept.get_mut(&event.index) {
+                            text.push_str(&delta.text);
+                        }
                         self.pending.push_back(Chunk {
                             delta: delta.text,
                             ..Chunk::default()
@@ -226,24 +241,15 @@ impl Reader {
                     // streamed as it comes, and kept on its block for the
                     // finish. Empty under `display: "omitted"`, where only
                     // the signature arrives.
-                    "thinking_delta" => {
-                        if let Some(Thought::Thinking { text, .. }) =
-                            self.thoughts.get_mut(&event.index)
-                        {
-                            text.push_str(&delta.thinking);
-                        }
-                        if !delta.thinking.is_empty() {
-                            self.pending.push_back(Chunk {
-                                reasoning: delta.thinking,
-                                ..Chunk::default()
-                            });
-                        }
-                    }
+                    "thinking_delta" => self.think(event.index, &delta.thinking),
+                    // **The signature, whole** (N5 of llm-wires#8's read): it
+                    // arrives in one delta, and one a gateway also put on the
+                    // start is replaced, never doubled.
                     "signature_delta" => {
-                        if let Some(Thought::Thinking { signature, .. }) =
-                            self.thoughts.get_mut(&event.index)
+                        if let Some(Kept::Thinking { signature, .. }) =
+                            self.kept.get_mut(&event.index)
                         {
-                            signature.push_str(&delta.signature);
+                            *signature = delta.signature;
                         }
                     }
                     // An empty delta, or a kind nobody has seen yet.
@@ -264,6 +270,8 @@ impl Reader {
                 let reason = event.delta.and_then(|d| d.stop_reason);
                 match reason.filter(|s| !s.is_empty()) {
                     Some(reason) => {
+                        // The turn as it came, before its calls are drained.
+                        let replay = self.replay();
                         // The only place the blocks are drained, so a caller
                         // never sees half an argument list.
                         let calls: Vec<ToolCall> = std::mem::take(&mut self.blocks)
@@ -284,7 +292,7 @@ impl Reader {
                             .collect();
                         self.pending.push_back(Chunk {
                             tool_calls: calls,
-                            thoughts: std::mem::take(&mut self.thoughts).into_values().collect(),
+                            replay,
                             finish: Some(convert::finish(&reason)),
                             usage: self.reportable(),
                             ..Chunk::default()
@@ -303,6 +311,68 @@ impl Reader {
             _ => {}
         }
         Ok(())
+    }
+
+    /// **Reasoning text for block `index`**: kept on its block as it came,
+    /// and streamed — a new block's first text after a blank line, so the
+    /// stream reads as a non-streamed answer's joined reasoning does (N3).
+    /// Nothing is emitted for empty text.
+    fn think(&mut self, index: u32, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let first = match self.kept.get_mut(&index) {
+            Some(Kept::Thinking { text: kept, .. }) => {
+                let first = kept.is_empty();
+                kept.push_str(text);
+                first
+            }
+            _ => false,
+        };
+        let reasoning = match first && self.reasoned {
+            true => format!("\n\n{text}"),
+            false => text.to_string(),
+        };
+        self.reasoned = true;
+        self.pending.push_back(Chunk {
+            reasoning,
+            ..Chunk::default()
+        });
+    }
+
+    /// **The turn as the model wrote it**, every block in index order
+    /// ([`convert::replay_of`]), drained. `None` for a turn with no thinking.
+    fn replay(&mut self) -> Option<crate::Replay> {
+        let mut at: BTreeMap<u32, serde_json::Value> = std::mem::take(&mut self.kept)
+            .into_iter()
+            .map(|(i, k)| {
+                (
+                    i,
+                    match k {
+                        Kept::Thinking { text, signature } => serde_json::json!(
+                            {"type": "thinking", "thinking": text, "signature": signature}
+                        ),
+                        Kept::Redacted { data } => {
+                            serde_json::json!({"type": "redacted_thinking", "data": data})
+                        }
+                        Kept::Text(text) => serde_json::json!({"type": "text", "text": text}),
+                    },
+                )
+            })
+            .collect();
+        for (i, b) in &self.blocks {
+            let input = match b.arguments.trim() {
+                "" => serde_json::json!({}),
+                // A call whose arguments are not JSON cannot be sent back as
+                // it came: the turn is rebuilt instead, and says so there.
+                text => serde_json::from_str(text).ok()?,
+            };
+            at.insert(
+                *i,
+                serde_json::json!({"type": "tool_use", "id": b.id, "name": b.name, "input": input}),
+            );
+        }
+        convert::replay_of(at.into_values().collect())
     }
 
     /// Fold an event's counters into the running total.
@@ -415,6 +485,9 @@ struct WireBlock {
     id: String,
     #[serde(default)]
     name: String,
+    /// A `text` block's opening text (usually empty).
+    #[serde(default)]
+    text: String,
     /// A `thinking` block's text and signature, as `content_block_start`
     /// opens it (usually both empty, the deltas bringing them).
     #[serde(default)]
@@ -461,17 +534,25 @@ mod tests {
             stopped: false,
             pending: VecDeque::new(),
             blocks: BTreeMap::new(),
-            thoughts: BTreeMap::new(),
+            kept: BTreeMap::new(),
+            reasoned: false,
             usage: Usage::default(),
         }
     }
 
+    /// The finish's replay, as JSON.
+    fn replayed(out: &[Chunk]) -> serde_json::Value {
+        let finish = out.iter().find(|c| c.finish.is_some()).expect("finish");
+        let replay = finish.replay.as_ref().expect("a replay");
+        serde_json::from_str(replay.as_json()).unwrap()
+    }
+
     /// **Pin: a thinking turn streams its reasoning before the first answer
-    /// token, and hands its signed blocks out with the finish** (solid
+    /// token, and hands the turn out with the finish as it came** (solid
     /// #3979). A recorded `display: "summarized"` stream: a thinking block
     /// whose text arrives in two deltas and whose signature in one, a
     /// redacted block, then the text. The reasoning chunks come first; the
-    /// finish carries both blocks, in order, exactly as received.
+    /// finish's replay is the three blocks, in order, exactly as received.
     #[test]
     fn a_thinking_turn_streams_its_reasoning_first_and_keeps_its_blocks() {
         let mut r = reader();
@@ -500,24 +581,73 @@ mod tests {
             .collect();
         assert_eq!(reasoning, "The rows are counted.");
         assert!(out[first_text..].iter().all(|c| c.reasoning.is_empty()));
-        let finish = out.iter().find(|c| c.finish.is_some()).expect("finish");
         assert_eq!(
-            finish.thoughts,
-            [
-                Thought::Thinking {
-                    text: "The rows are counted.".into(),
-                    signature: "sig-1".into()
-                },
-                Thought::Redacted {
-                    data: "opaque".into()
-                }
-            ]
+            replayed(&out),
+            serde_json::json!([
+                {"type": "thinking", "thinking": "The rows are counted.", "signature": "sig-1"},
+                {"type": "redacted_thinking", "data": "opaque"},
+                {"type": "text", "text": "Three."},
+            ])
+        );
+    }
+
+    /// **Pin: an interleaved turn goes back in the order it came** (B1 of
+    /// llm-wires#8's read). Opus 5.5's parallel calls, as `[thinking,
+    /// tool_use, thinking, tool_use]`: the replay is those four blocks in
+    /// that order, never the thinking gathered first. The second block's
+    /// reasoning streams after the first call has (N2), and starts with the
+    /// blank line a non-streamed answer joins blocks with (N3). A signature
+    /// a gateway put on the start as well as in its delta is not doubled
+    /// (N5).
+    #[test]
+    fn an_interleaved_turn_keeps_its_blocks_in_order() {
+        let mut r = reader();
+        let out = events(
+            &mut r,
+            &[
+                r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":"sig-a"}}"#,
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Read the rows."}}"#,
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig-a"}}"#,
+                r#"{"type":"content_block_stop","index":0}"#,
+                r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_a","name":"query","input":{}}}"#,
+                r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"n\":1}"}}"#,
+                r#"{"type":"content_block_stop","index":1}"#,
+                r#"{"type":"content_block_start","index":2,"content_block":{"type":"thinking","thinking":"","signature":""}}"#,
+                r#"{"type":"content_block_delta","index":2,"delta":{"type":"thinking_delta","thinking":"Then the totals."}}"#,
+                r#"{"type":"content_block_delta","index":2,"delta":{"type":"signature_delta","signature":"sig-b"}}"#,
+                r#"{"type":"content_block_stop","index":2}"#,
+                r#"{"type":"content_block_start","index":3,"content_block":{"type":"tool_use","id":"toolu_b","name":"query","input":{}}}"#,
+                r#"{"type":"content_block_stop","index":3}"#,
+                r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"}}"#,
+            ],
+        );
+        let reasoning: Vec<&str> = out
+            .iter()
+            .filter(|c| !c.reasoning.is_empty())
+            .map(|c| c.reasoning.as_str())
+            .collect();
+        assert_eq!(reasoning, ["Read the rows.", "\n\nThen the totals."]);
+        let call = out
+            .iter()
+            .position(|c| c.tool_call_delta.is_some())
+            .unwrap();
+        let second = out.iter().rposition(|c| !c.reasoning.is_empty()).unwrap();
+        assert!(call < second, "{out:?}");
+        assert_eq!(
+            replayed(&out),
+            serde_json::json!([
+                {"type": "thinking", "thinking": "Read the rows.", "signature": "sig-a"},
+                {"type": "tool_use", "id": "toolu_a", "name": "query", "input": {"n": 1}},
+                {"type": "thinking", "thinking": "Then the totals.", "signature": "sig-b"},
+                {"type": "tool_use", "id": "toolu_b", "name": "query", "input": {}},
+            ])
         );
     }
 
     /// **Pin: under `display: "omitted"` the block is kept, and nothing
-    /// streams** (solid #3979): an empty thinking block with a signature
-    /// yields no reasoning chunk, and its block still rides the finish.
+    /// streams** (solid #3979, N6 of llm-wires#8's read): an empty thinking
+    /// block with a signature yields no chunk at all — only the text and the
+    /// finish are emitted — and its block still rides the finish.
     #[test]
     fn an_omitted_thinking_block_streams_nothing_and_is_kept() {
         let mut r = reader();
@@ -525,6 +655,7 @@ mod tests {
             &mut r,
             &[
                 r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}"#,
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":""}}"#,
                 r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig-2"}}"#,
                 r#"{"type":"content_block_stop","index":0}"#,
                 r#"{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}"#,
@@ -532,15 +663,33 @@ mod tests {
                 r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#,
             ],
         );
-        assert!(out.iter().all(|c| c.reasoning.is_empty()), "{out:?}");
-        let finish = out.iter().find(|c| c.finish.is_some()).expect("finish");
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert_eq!(out[0].delta, "Hi.");
         assert_eq!(
-            finish.thoughts,
-            [Thought::Thinking {
-                text: String::new(),
-                signature: "sig-2".into()
-            }]
+            replayed(&out),
+            serde_json::json!([
+                {"type": "thinking", "thinking": "", "signature": "sig-2"},
+                {"type": "text", "text": "Hi."},
+            ])
         );
+    }
+
+    /// **Pin: text a thinking block opens with streams too** (N6), and a
+    /// block a `max_tokens` cut left unsigned is not kept (N4): a turn whose
+    /// only thinking is such a block has nothing to send back.
+    #[test]
+    fn a_block_opening_with_text_streams_it_and_an_unsigned_one_is_not_kept() {
+        let mut r = reader();
+        let out = events(
+            &mut r,
+            &[
+                r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"Already.","signature":""}}"#,
+                r#"{"type":"message_delta","delta":{"stop_reason":"max_tokens"}}"#,
+            ],
+        );
+        assert_eq!(out[0].reasoning, "Already.");
+        let finish = out.iter().find(|c| c.finish.is_some()).expect("finish");
+        assert_eq!(finish.replay, None);
     }
 
     fn events(r: &mut Reader, data: &[&str]) -> Vec<Chunk> {

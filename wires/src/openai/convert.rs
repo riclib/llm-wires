@@ -272,20 +272,29 @@ struct ChoiceMessage {
     /// **The model's reasoning** (solid #3979), in either spelling a
     /// compatible server uses: `reasoning` (OpenRouter, vLLM's and SGLang's
     /// gateways) or `reasoning_content` (Ollama, DeepSeek). OpenAI's own
-    /// models send neither.
+    /// models send neither. Read as any JSON, and taken only as a string
+    /// (S1 of llm-wires#8's read): a gateway that puts an object there costs
+    /// its reasoning, never the frame.
     #[serde(default)]
-    reasoning: Option<String>,
+    reasoning: Option<serde_json::Value>,
     #[serde(default)]
-    reasoning_content: Option<String>,
+    reasoning_content: Option<serde_json::Value>,
 }
 
 /// **The reasoning text of a message or a delta**, whichever field carried
 /// it (solid #3979). Both present is a server that sends one twice; the
-/// first non-empty is the text.
-pub(crate) fn reasoning_of(reasoning: Option<String>, reasoning_content: Option<String>) -> String {
-    reasoning
-        .filter(|r| !r.is_empty())
-        .or(reasoning_content)
+/// first non-empty string is the text, and anything that is not a string is
+/// none.
+pub(crate) fn reasoning_of(
+    reasoning: Option<serde_json::Value>,
+    reasoning_content: Option<serde_json::Value>,
+) -> String {
+    let text = |v: Option<serde_json::Value>| match v {
+        Some(serde_json::Value::String(s)) if !s.is_empty() => Some(s),
+        _ => None,
+    };
+    text(reasoning)
+        .or_else(|| text(reasoning_content))
         .unwrap_or_default()
 }
 
@@ -337,7 +346,7 @@ pub(crate) fn response(text: &str) -> Result<ChatResponse> {
             tool_call_id: None,
             reasoning: reasoning_of(choice.message.reasoning, choice.message.reasoning_content),
             // This wire signs nothing: there is nothing to send back.
-            thoughts: Vec::new(),
+            replay: None,
         },
         tool_calls,
         usage: resp.usage.map(usage).unwrap_or_default(),
@@ -523,6 +532,19 @@ mod tests {
         }
         let plain = response(r#"{"choices":[{"message":{"content":"Three"}}]}"#).unwrap();
         assert!(plain.message.reasoning.is_empty());
+        // An empty `reasoning` beside a full `reasoning_content` is the
+        // latter; an object under `reasoning` is none and costs nothing (S1).
+        let both = response(
+            r#"{"choices":[{"message":{"content":"Three","reasoning":"","reasoning_content":"Counted."}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(both.message.reasoning, "Counted.");
+        let odd = response(
+            r#"{"choices":[{"message":{"content":"Three","reasoning":{"summary":"x"}}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(odd.message.content, "Three");
+        assert!(odd.message.reasoning.is_empty());
     }
 
     /// **`thinking` is `reasoning_effort`, and `off` is `none`** (solid

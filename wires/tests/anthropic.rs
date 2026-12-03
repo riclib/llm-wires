@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 use futures_util::StreamExt;
 use llm_wires::testing::{Reply, fixture};
-use llm_wires::{ChatRequest, Error, Finish, Message, Tool, ToolCall, Wire};
+use llm_wires::{ChatRequest, Error, Finish, Message, Replay, Tool, ToolCall, Wire};
 use wire_secret::Secret;
 
 #[tokio::test]
@@ -56,6 +56,8 @@ async fn the_request_carries_the_api_key_the_version_and_the_gateway_headers() {
     // Required by this wire: without it every request is a 400.
     assert_eq!(seen.header("anthropic-version"), Some("2023-06-01"));
     assert_eq!(seen.header("x-tenant"), Some("acme"));
+    // No turn went back with its thinking, so no beta.
+    assert_eq!(seen.header("anthropic-beta"), None);
     assert_eq!(
         seen.json(),
         serde_json::json!({
@@ -453,3 +455,49 @@ const ANSWER: &str = r#"{
   "stop_reason": "end_turn", "stop_sequence": null,
   "usage": {"input_tokens": 9, "output_tokens": 1}
 }"#;
+
+/// **A turn sent back with its thinking carries the beta its net needs**
+/// (solid #3979, S2 of llm-wires#8's read): the `drop_block` on the body is
+/// read only under `thinking-binding-controls-2026-08-01`, so the header goes
+/// on this request, beside the turn, as it came.
+#[tokio::test]
+async fn a_replayed_turn_goes_with_the_binding_beta() {
+    let f = fixture(Reply::Json(ANSWER)).await;
+    let client = llm_wires::build(
+        Wire::Anthropic {
+            endpoint: f.root(),
+            model: "claude-opus-5-5".into(),
+            headers: BTreeMap::new(),
+        },
+        Some(Secret::from("sk-ant-test-key")),
+    )
+    .unwrap();
+    let blocks = serde_json::json!([
+        {"type": "thinking", "thinking": "", "signature": "sig-a"},
+        {"type": "tool_use", "id": "toolu_a", "name": "query", "input": {}},
+    ]);
+    client
+        .chat(ChatRequest {
+            messages: vec![
+                Message::user("count"),
+                Message::assistant("")
+                    .with_tool_calls(vec![ToolCall {
+                        id: "toolu_a".into(),
+                        name: "query".into(),
+                        arguments: "{}".into(),
+                    }])
+                    .with_replay(Some(Replay::from_json(blocks.to_string()))),
+                Message::tool("toolu_a", "3"),
+            ],
+            max_tokens: Some(64),
+            ..ChatRequest::default()
+        })
+        .await
+        .unwrap();
+    let seen = f.request();
+    assert_eq!(
+        seen.header("anthropic-beta"),
+        Some("thinking-binding-controls-2026-08-01")
+    );
+    assert_eq!(seen.json()["messages"][1]["content"], blocks);
+}

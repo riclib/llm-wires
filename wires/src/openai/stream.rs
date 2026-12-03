@@ -289,9 +289,9 @@ struct WireDelta {
     /// The reasoning, in either spelling (solid #3979,
     /// [`super::convert::reasoning_of`]).
     #[serde(default)]
-    reasoning: Option<String>,
+    reasoning: Option<serde_json::Value>,
     #[serde(default)]
-    reasoning_content: Option<String>,
+    reasoning_content: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -372,6 +372,17 @@ mod tests {
             ],
         );
         assert!(out.iter().all(|c| c.reasoning.is_empty()), "{out:?}");
+        // An object under `reasoning` fails nothing (S1): the frame's text
+        // still arrives.
+        let mut odd = reader();
+        let out = frames(
+            &mut odd,
+            &[
+                r#"{"choices":[{"index":0,"delta":{"reasoning":{"x":1},"content":"Hi"},"finish_reason":null}]}"#,
+            ],
+        );
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(out[0].delta, "Hi");
     }
 
     #[test]
