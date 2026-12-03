@@ -19,9 +19,47 @@ use crate::{Error, Result};
 /// this config through `use_preconfigured_tls`, so no other crate's choice
 /// leaks in.
 pub(crate) fn provider() -> Arc<rustls::crypto::CryptoProvider> {
-    rustls::crypto::CryptoProvider::get_default()
+    let chosen = rustls::crypto::CryptoProvider::get_default()
         .cloned()
-        .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+        .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+    // **A classical provider is said, once** (S1 of llm-wires#12's read): a
+    // process default with no ML-KEM group (ring, say) would turn every wire
+    // classical with no sign of it.
+    if !post_quantum(&chosen) {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(
+                "the process's TLS provider offers no ML-KEM key exchange: provider \
+                 endpoints are reached with classical key exchange only"
+            );
+        });
+    }
+    chosen
+}
+
+/// **The key exchange groups a wire offers, in the order it offers them**
+/// (solid #4004): the names rustls gives them (`X25519MLKEM768`, `X25519`,
+/// …), for a caller that records or checks what its connections propose.
+pub fn groups() -> Vec<String> {
+    provider()
+        .kx_groups
+        .iter()
+        .map(|g| format!("{:?}", g.name()))
+        .collect()
+}
+
+/// Whether `provider` offers an ML-KEM group, hybrid or not.
+fn post_quantum(provider: &rustls::crypto::CryptoProvider) -> bool {
+    use rustls::NamedGroup;
+    provider.kx_groups.iter().any(|g| {
+        matches!(
+            g.name(),
+            NamedGroup::X25519MLKEM768
+                | NamedGroup::secp256r1MLKEM768
+                | NamedGroup::MLKEM768
+                | NamedGroup::MLKEM1024
+        )
+    })
 }
 
 /// The client config every wire's reqwest client is built over.
