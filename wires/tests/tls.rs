@@ -94,8 +94,8 @@ async fn listen(
     key: Vec<u8>,
     heard: Arc<Mutex<Option<Vec<String>>>>,
 ) -> SocketAddr {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let signing = rustls::crypto::ring::sign::any_supported_type(&PrivateKeyDer::Pkcs8(
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let signing = rustls::crypto::aws_lc_rs::sign::any_supported_type(&PrivateKeyDer::Pkcs8(
         PrivatePkcs8KeyDer::from(key),
     ))
     .unwrap();
