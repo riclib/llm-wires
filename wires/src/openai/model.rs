@@ -5,6 +5,9 @@
 //! endpoint reads as no thinking and a model that does not think ignores
 //! (0.40.11: qwen3.6 and nimble stop their trace; qwen3.6-nothink answers
 //! the same either way).
+//!
+//! **And whether it takes a `temperature` at all** (solid #3982): a model
+//! whose temperature is fixed answers any value with a 400.
 
 use crate::Thinking;
 
@@ -18,12 +21,31 @@ fn bare(model: &str) -> String {
         .to_ascii_lowercase()
 }
 
+/// **The models whose temperature is fixed**, by bare id prefix: any
+/// `temperature` is a 400 (`'temperature' must be 1`, subq-savant-1.4,
+/// measured on solid #3978). This list is the one place it is kept.
+const FIXED_TEMPERATURE: &[&str] = &["subq-savant-"];
+
+/// **The models that always reason**: `reasoning_effort: none` is a 400
+/// (*Thinking cannot be disabled for this model*, subq-savant-1.4, solid
+/// #3978), so `off` sends nothing, as the o-series'.
+const ALWAYS_REASONS: &[&str] = &["subq-savant-"];
+
+/// **Whether a request on `model` may carry a `temperature`** (solid #3982):
+/// false for a model in [`FIXED_TEMPERATURE`], whose request goes without
+/// one, said once per model.
+pub fn takes_temperature(model: &str) -> bool {
+    let id = bare(model);
+    !FIXED_TEMPERATURE.iter().any(|p| id.starts_with(p))
+}
+
 /// **The `reasoning_effort` a request on `model` sends for `thinking`**, or
 /// `None` for none at all, said once:
 /// - `gpt-4…`, `gpt-3…`, `chatgpt-4o…` reason not at all and refuse the field
 ///   at any value: never sent.
 /// - the o-series (`o1`, `o3`, `o4-mini`…) take `low`, `medium`, `high` and
-///   have no off: `off` sends nothing.
+///   have no off: `off` sends nothing. So do the models in
+///   [`ALWAYS_REASONS`].
 /// - `gpt-5`, `gpt-5-mini`, `gpt-5-nano` (and their dated ids) take
 ///   `minimal` as their least, not `none`: `off` sends `minimal`.
 /// - `gpt-5.1` on, and every id not OpenAI's own, take all four: `off` is
@@ -47,7 +69,7 @@ pub(crate) fn effort(model: &str, thinking: Thinking) -> Option<&'static str> {
     let o_series = ["o1", "o3", "o4"].iter().any(|p| {
         id.strip_prefix(p)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
-    });
+    }) || ALWAYS_REASONS.iter().any(|p| id.starts_with(p));
     if o_series && thinking == Thinking::Off {
         return crate::said_once(
             model,

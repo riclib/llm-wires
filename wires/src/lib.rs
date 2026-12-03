@@ -167,6 +167,7 @@ pub use extraction::{
 };
 pub use image::Image;
 pub use judgement::{Answer, Judgement, Question, Verdict};
+pub use openai::model as openai_model;
 pub use types::{
     ChatRequest, ChatResponse, Chunk, Finish, Info, Message, Role, Thinking, Tool, ToolCall,
     ToolCallDelta, Usage,

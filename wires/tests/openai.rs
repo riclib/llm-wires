@@ -591,3 +591,108 @@ const ANSWER: &str = r#"{
   "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
   "usage": {"prompt_tokens": 9, "completion_tokens": 1, "total_tokens": 10}
 }"#;
+
+/// Every chunk a stream yields, errors kept: what the caller sees.
+async fn streamed(events: &'static [&'static str]) -> Vec<Result<llm_wires::Chunk, String>> {
+    let f = fixture(Reply::Sse(events)).await;
+    let client = llm_wires::build(
+        Wire::openai(f.endpoint(), "subq-savant-1.4"),
+        Some(Secret::from("sk-test")),
+    )
+    .unwrap();
+    let mut stream = client
+        .chat_stream(ChatRequest::ask("", "list the primes"))
+        .await
+        .unwrap();
+    let mut out = Vec::new();
+    while let Some(c) = stream.next().await {
+        out.push(c.map_err(|e| e.to_string()));
+    }
+    out
+}
+
+/// **Pin: a stream cut before it finished is an error, never a whole
+/// answer** (#3983). A provider that fails a stream may just close the body
+/// (subq documents it; gateways do the same): text, then nothing, no finish
+/// reason and no `[DONE]`. The caller is told, after the text it already
+/// had. A body whose finish arrived and whose `[DONE]` alone is missing is a
+/// finished turn, and is not an error. **Mutated** (#611): EOF treated as
+/// `[DONE]` — red at the cut.
+#[tokio::test]
+async fn a_stream_cut_before_it_finished_is_an_error() {
+    const CUT: &[&str] = &[
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"2, 3, 5,\"},\"finish_reason\":null}]}\n\n",
+    ];
+    let got = streamed(CUT).await;
+    let text: String = got
+        .iter()
+        .filter_map(|c| c.as_ref().ok())
+        .map(|c| c.delta.as_str())
+        .collect();
+    assert_eq!(text, "2, 3, 5,", "the text it had is still handed on");
+    let last = got.last().expect("a last item");
+    let err = last.as_ref().expect_err("the cut is said, last");
+    assert!(err.contains("ended before the turn finished"), "{err}");
+
+    const NO_DONE: &[&str] = &[
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"2, 3, 5, 7\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+    ];
+    let got = streamed(NO_DONE).await;
+    assert!(got.iter().all(Result::is_ok), "{got:?}");
+    assert!(
+        got.iter()
+            .any(|c| c.as_ref().unwrap().finish == Some(Finish::Stop))
+    );
+}
+
+/// **Pin: a model with a fixed temperature is sent none, and one that always
+/// reasons is not told to stop** (solid #3982). subq-savant answers any
+/// `temperature` but 1 with a 400, and `reasoning_effort: none` with another
+/// (*Thinking cannot be disabled*). Asked with `temperature: 0.2` and
+/// `thinking: off`, its request carries neither; a model not in the table is
+/// sent both as asked. **Mutated** (#611): `req.temperature` alone — red at
+/// savant's temperature; savant out of `ALWAYS_REASONS` — red at its
+/// `reasoning_effort`.
+#[tokio::test]
+async fn a_model_with_a_fixed_temperature_is_sent_none() {
+    for (model, temperature, effort) in [
+        ("subq-savant-1.4", None, None),
+        ("gpt-5.4", Some(0.2), Some("none")),
+    ] {
+        let f = fixture(Reply::Json(
+            r#"{"choices":[{"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]}"#,
+        ))
+        .await;
+        let client = llm_wires::build(
+            Wire::openai(f.endpoint(), model),
+            Some(Secret::from("sk-test")),
+        )
+        .unwrap();
+        client
+            .chat(ChatRequest {
+                messages: vec![Message::user("Say hi")],
+                temperature: Some(0.2),
+                thinking: Some(llm_wires::Thinking::Off),
+                ..ChatRequest::default()
+            })
+            .await
+            .unwrap();
+        let sent = f.request().json();
+        assert_eq!(
+            sent.get("temperature").and_then(|t| t.as_f64()),
+            temperature,
+            "{model}: {sent}"
+        );
+        assert_eq!(
+            sent.get("reasoning_effort").and_then(|t| t.as_str()),
+            effort,
+            "{model}: {sent}"
+        );
+    }
+    assert!(!llm_wires::openai_model::takes_temperature(
+        "subq-savant-1.4"
+    ));
+    assert!(llm_wires::openai_model::takes_temperature("gpt-4o"));
+}
