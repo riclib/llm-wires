@@ -169,8 +169,8 @@ pub use image::Image;
 pub use judgement::{Answer, Judgement, Question, Verdict};
 pub use openai::model as openai_model;
 pub use types::{
-    ChatRequest, ChatResponse, Chunk, Finish, Info, Message, Role, Thinking, Tool, ToolCall,
-    ToolCallDelta, Usage,
+    ChatRequest, ChatResponse, Chunk, Finish, Info, Message, Role, Thinking, Thought, Tool,
+    ToolCall, ToolCallDelta, Usage,
 };
 
 /// A streamed turn: chunks in order, then the end.

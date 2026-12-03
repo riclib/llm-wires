@@ -47,6 +47,30 @@ pub struct Message {
     pub tool_calls: Vec<ToolCall>,
     /// Set on a `tool` turn: which call this answers.
     pub tool_call_id: Option<String>,
+    /// **What the model reasoned before this assistant turn, as text**
+    /// (solid #3979): Anthropic's summarised thinking, or the `reasoning` /
+    /// `reasoning_content` an OpenAI-compatible server sends. Empty when the
+    /// model sent none. Read, never sent: a wire takes [`Message::thoughts`]
+    /// back, not this.
+    pub reasoning: String,
+    /// **The signed thinking blocks this assistant turn carried**, as the
+    /// wire returned them (Anthropic's `thinking` and `redacted_thinking`).
+    /// Sent back unchanged, ahead of the turn's text and tool calls, so a
+    /// tool loop keeps the model's reasoning; a turn the caller builds has
+    /// none.
+    pub thoughts: Vec<Thought>,
+}
+
+/// **One signed thinking block** (solid #3979): opaque to the caller, and
+/// sent back exactly as it came, since the API rejects a block whose content
+/// was changed. `text` may be empty — the model's reasoning is carried by the
+/// signature whatever was displayed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Thought {
+    /// A `thinking` block: what was displayed of it, and its signature.
+    Thinking { text: String, signature: String },
+    /// A `redacted_thinking` block: encrypted, its `data` only.
+    Redacted { data: String },
 }
 
 impl Message {
@@ -70,6 +94,8 @@ impl Message {
             images: Vec::new(),
             tool_calls: Vec::new(),
             tool_call_id: Some(tool_call_id.into()),
+            reasoning: String::new(),
+            thoughts: Vec::new(),
         }
     }
 
@@ -80,7 +106,16 @@ impl Message {
             images: Vec::new(),
             tool_calls: Vec::new(),
             tool_call_id: None,
+            reasoning: String::new(),
+            thoughts: Vec::new(),
         }
+    }
+
+    /// An assistant turn with the thinking blocks it came with, to send back
+    /// in a tool loop.
+    pub fn with_thoughts(mut self, thoughts: Vec<Thought>) -> Message {
+        self.thoughts = thoughts;
+        self
     }
 
     /// An assistant turn that asked for tools; the content may be empty.
@@ -342,6 +377,14 @@ pub struct ToolCallDelta {
 pub struct Chunk {
     /// Incremental text.
     pub delta: String,
+    /// **Incremental reasoning** (solid #3979): what the model thinks, as it
+    /// thinks it, ahead of the answer. Empty on a chunk that carries none,
+    /// and on every chunk of a model that streams no reasoning text.
+    pub reasoning: String,
+    /// **The turn's signed thinking blocks**, complete, emitted once with the
+    /// finish frame as [`Chunk::tool_calls`] are, for the caller to send back
+    /// on the next request of a tool loop ([`Message::thoughts`]).
+    pub thoughts: Vec<Thought>,
     /// Complete tool calls, emitted once with the finish frame.
     pub tool_calls: Vec<ToolCall>,
     /// One argument fragment, as it arrives.

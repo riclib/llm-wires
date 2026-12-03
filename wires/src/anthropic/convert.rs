@@ -20,8 +20,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ChatRequest, ChatResponse, Error, Finish, Message, Result, Role, Thinking, ToolCall, Usage,
-    http,
+    ChatRequest, ChatResponse, Error, Finish, Message, Result, Role, Thinking, Thought, ToolCall,
+    Usage, http,
 };
 
 use super::DEFAULT_MAX_TOKENS;
@@ -62,6 +62,28 @@ pub(crate) struct Request {
 struct ThinkingMode {
     #[serde(rename = "type")]
     kind: &'static str,
+    /// **`summarized`, where the model takes it** (solid #3979): from 4.7
+    /// the default is `omitted`, which streams thinking blocks with no text,
+    /// and a caller that shows the reasoning shows nothing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    display: Option<&'static str>,
+}
+
+impl ThinkingMode {
+    fn disabled() -> ThinkingMode {
+        ThinkingMode {
+            kind: "disabled",
+            display: None,
+        }
+    }
+
+    /// Adaptive, asking for the reasoning's text where `model` can be asked.
+    fn adaptive(model: &str) -> ThinkingMode {
+        ThinkingMode {
+            kind: "adaptive",
+            display: super::model::takes_display(model).then_some("summarized"),
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -135,6 +157,11 @@ enum Block {
     /// An image, as base64 with its media type: this wire takes no URL here.
     #[serde(rename = "image")]
     Image { source: ImageSource },
+    /// A signed thinking block sent back (solid #3979), as it came.
+    #[serde(rename = "thinking")]
+    Thinking { thinking: String, signature: String },
+    #[serde(rename = "redacted_thinking")]
+    RedactedThinking { data: String },
 }
 
 #[derive(Debug, Serialize)]
@@ -222,7 +249,19 @@ pub(crate) fn request(req: ChatRequest, model: &str, stream: bool) -> Result<Req
             }
             Role::Assistant => {
                 let has_calls = !m.tool_calls.is_empty();
-                let mut content = Vec::with_capacity(m.tool_calls.len() + 1);
+                let mut content = Vec::with_capacity(m.thoughts.len() + m.tool_calls.len() + 1);
+                // **The turn's thinking first, exactly as it came** (solid
+                // #3979): the API takes a block back only unchanged, and only
+                // ahead of the text and tool calls it reasoned toward.
+                for thought in m.thoughts {
+                    content.push(match thought {
+                        Thought::Thinking { text, signature } => Block::Thinking {
+                            thinking: text,
+                            signature,
+                        },
+                        Thought::Redacted { data } => Block::RedactedThinking { data },
+                    });
+                }
                 // The same sentence, and its one exception: an assistant turn
                 // that is ONLY tool calls has no text block at all, because an
                 // empty one beside them is what this wire rejects. With no
@@ -348,9 +387,18 @@ fn thinking_of(
     thinking: Option<Thinking>,
 ) -> (Option<ThinkingMode>, Option<OutputConfig>) {
     match thinking {
-        None => (None, None),
+        // **Unset is the model's default, and a model that thinks by default
+        // is asked for the text of it** (solid #3979): `adaptive` is that
+        // default's own wire value, so the only change is `display`. A model
+        // whose default is not to think is sent nothing, as before.
+        None => {
+            match super::model::thinks_by_default(model) && super::model::takes_display(model) {
+                true => (Some(ThinkingMode::adaptive(model)), None),
+                false => (None, None),
+            }
+        }
         Some(Thinking::Off) => match super::model::takes_thinking_off(model) {
-            true => (Some(ThinkingMode { kind: "disabled" }), None),
+            true => (Some(ThinkingMode::disabled()), None),
             false => {
                 said_once(
                     model,
@@ -363,8 +411,7 @@ fn thinking_of(
             let effort = super::model::takes_effort(model).then(|| OutputConfig {
                 effort: level.as_str(),
             });
-            let mode =
-                super::model::takes_adaptive(model).then_some(ThinkingMode { kind: "adaptive" });
+            let mode = super::model::takes_adaptive(model).then(|| ThinkingMode::adaptive(model));
             if effort.is_none() && mode.is_none() {
                 said_once(
                     model,
@@ -442,6 +489,14 @@ struct ResponseBlock {
     name: String,
     #[serde(default)]
     input: Option<serde_json::Value>,
+    /// A `thinking` block's text and signature; a `redacted_thinking`
+    /// block's body (solid #3979).
+    #[serde(default)]
+    thinking: String,
+    #[serde(default)]
+    signature: String,
+    #[serde(default)]
+    data: String,
 }
 
 /// A completed turn.
@@ -455,9 +510,17 @@ pub(crate) fn response(text: &str) -> Result<ChatResponse> {
 
     let mut content = String::new();
     let mut tool_calls: Vec<ToolCall> = Vec::new();
+    let mut thoughts: Vec<Thought> = Vec::new();
     for block in resp.content {
         match block.kind.as_str() {
             "text" => content.push_str(&block.text),
+            // The reasoning (solid #3979): kept whole for the loop, its text
+            // read as the turn's reasoning.
+            "thinking" => thoughts.push(Thought::Thinking {
+                text: block.thinking,
+                signature: block.signature,
+            }),
+            "redacted_thinking" => thoughts.push(Thought::Redacted { data: block.data }),
             "tool_use" => tool_calls.push(ToolCall {
                 id: block.id,
                 name: block.name,
@@ -468,8 +531,8 @@ pub(crate) fn response(text: &str) -> Result<ChatResponse> {
                     .map(|v| v.to_string())
                     .unwrap_or_else(|| "{}".into()),
             }),
-            // A thinking block, or a kind nobody has seen yet: not an error.
-            // A wire that adds a block type must not end a turn with one.
+            // A kind nobody has seen yet: not an error. A wire that adds a
+            // block type must not end a turn with one.
             _ => {}
         }
     }
@@ -481,6 +544,15 @@ pub(crate) fn response(text: &str) -> Result<ChatResponse> {
             images: Vec::new(),
             tool_calls: tool_calls.clone(),
             tool_call_id: None,
+            reasoning: thoughts
+                .iter()
+                .filter_map(|t| match t {
+                    Thought::Thinking { text, .. } => Some(text.as_str()),
+                    Thought::Redacted { .. } => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n"),
+            thoughts,
         },
         tool_calls,
         usage: resp.usage.map(usage).unwrap_or_default(),
@@ -735,6 +807,60 @@ mod tests {
         );
     }
 
+    /// **Pin: a turn's thinking goes back first, as it came** (solid
+    /// #3979): an assistant turn carrying a signed block and a redacted one
+    /// sends both, in order and unchanged, ahead of its text and tool calls;
+    /// and a non-streamed answer's thinking blocks are read back onto the
+    /// message, their text joined as its reasoning.
+    #[test]
+    fn thinking_goes_back_first_and_is_read_from_an_answer() {
+        let req = ChatRequest {
+            messages: vec![
+                Message::user("count"),
+                Message::assistant("")
+                    .with_thoughts(vec![
+                        Thought::Thinking {
+                            text: "Rows first.".into(),
+                            signature: "sig-1".into(),
+                        },
+                        Thought::Redacted {
+                            data: "opaque".into(),
+                        },
+                    ])
+                    .with_tool_calls(vec![ToolCall {
+                        id: "toolu_a".into(),
+                        name: "query".into(),
+                        arguments: "{}".into(),
+                    }]),
+                Message::tool("toolu_a", "3"),
+            ],
+            ..ChatRequest::default()
+        };
+        let out = build(req);
+        assert_eq!(
+            out["messages"][1]["content"],
+            serde_json::json!([
+                {"type": "thinking", "thinking": "Rows first.", "signature": "sig-1"},
+                {"type": "redacted_thinking", "data": "opaque"},
+                {"type": "tool_use", "id": "toolu_a", "name": "query", "input": {}},
+            ])
+        );
+        let said = response(
+            r#"{"content":[{"type":"thinking","thinking":"Three rows.","signature":"sig-2"},
+                {"type":"text","text":"Three."}],"stop_reason":"end_turn"}"#,
+        )
+        .unwrap();
+        assert_eq!(said.message.content, "Three.");
+        assert_eq!(said.message.reasoning, "Three rows.");
+        assert_eq!(
+            said.message.thoughts,
+            [Thought::Thinking {
+                text: "Three rows.".into(),
+                signature: "sig-2".into()
+            }]
+        );
+    }
+
     #[test]
     fn the_cache_breakpoint_lands_on_the_last_system_block_and_the_last_tool() {
         let tools = |n: usize| {
@@ -962,7 +1088,7 @@ mod tests {
         let high = sent("claude-opus-5-5", Some(Thinking::High), None);
         assert_eq!(
             high["thinking"],
-            serde_json::json!({"type": "adaptive"}),
+            serde_json::json!({"type": "adaptive", "display": "summarized"}),
             "{high}"
         );
         assert_eq!(
@@ -981,6 +1107,30 @@ mod tests {
             off46["temperature"], 0.0,
             "off keeps a 4.6's temperature: {off46}"
         );
+        // **The reasoning's text is asked for** (solid #3979): an unset
+        // `thinking` on a model that thinks by default is its own default,
+        // `adaptive`, with `display: summarized`; a 4.x that does not think
+        // by default is sent nothing; a 4.6 that thinks is not sent `display`
+        // (it summarises by default), and a 4.7 is.
+        let unset55 = sent("claude-opus-5-5", None, None);
+        assert_eq!(
+            unset55["thinking"],
+            serde_json::json!({"type": "adaptive", "display": "summarized"}),
+            "{unset55}"
+        );
+        assert!(unset55.get("output_config").is_none(), "{unset55}");
+        let unset48 = sent("claude-opus-4-8", None, None);
+        assert!(
+            unset48.get("thinking").is_none(),
+            "4.8 is not turned on: {unset48}"
+        );
+        assert_eq!(
+            low46["thinking"],
+            serde_json::json!({"type": "adaptive"}),
+            "{low46}"
+        );
+        let low47 = sent("claude-opus-4-7", Some(Thinking::Low), None);
+        assert_eq!(low47["thinking"]["display"], "summarized", "{low47}");
         let opus45 = sent("claude-opus-4-5", Some(Thinking::Medium), None);
         assert_eq!(opus45["output_config"]["effort"], "medium", "{opus45}");
         assert!(

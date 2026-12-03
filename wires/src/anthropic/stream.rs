@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, VecDeque};
 use serde::Deserialize;
 
 use super::convert;
-use crate::{Chunk, ChunkStream, Error, Result, ToolCall, ToolCallDelta, Usage, sse};
+use crate::{Chunk, ChunkStream, Error, Result, Thought, ToolCall, ToolCallDelta, Usage, sse};
 
 /// The body, framed and mapped.
 pub(crate) fn chunks(resp: reqwest::Response) -> ChunkStream {
@@ -31,6 +31,7 @@ pub(crate) fn chunks(resp: reqwest::Response) -> ChunkStream {
         stopped: false,
         pending: VecDeque::new(),
         blocks: BTreeMap::new(),
+        thoughts: BTreeMap::new(),
         usage: Usage::default(),
     };
     Box::pin(futures_util::stream::unfold(reader, |mut r| async move {
@@ -98,6 +99,11 @@ struct Reader {
     /// blocks are not in here: their deltas carry their own text and nothing
     /// has to be remembered about them.
     blocks: BTreeMap<u32, ToolBlock>,
+    /// **`thinking` and `redacted_thinking` blocks under construction**, by
+    /// content-block index (solid #3979): their text as `thinking_delta`s
+    /// bring it, their signature from `signature_delta`. Drained, in block
+    /// order, onto the finish chunk, for the caller to send back.
+    thoughts: BTreeMap<u32, Thought>,
     /// What the turn has cost so far. `message_start` reports the input side
     /// before a token of output exists and `message_delta` the output side at
     /// the end, so neither event has the whole of it and the reader keeps the
@@ -137,6 +143,36 @@ impl Reader {
             }
 
             "content_block_start" => {
+                // A thinking block opens empty (its text streams as deltas);
+                // a redacted one arrives whole, its `data` on the start.
+                match event.content_block.as_ref().map(|b| b.kind.as_str()) {
+                    Some("thinking") => {
+                        let b = event.content_block.as_ref().expect("matched");
+                        self.thoughts.insert(
+                            event.index,
+                            Thought::Thinking {
+                                text: b.thinking.clone(),
+                                signature: b.signature.clone(),
+                            },
+                        );
+                        if !b.thinking.is_empty() {
+                            self.pending.push_back(Chunk {
+                                reasoning: b.thinking.clone(),
+                                ..Chunk::default()
+                            });
+                        }
+                    }
+                    Some("redacted_thinking") => {
+                        let b = event.content_block.as_ref().expect("matched");
+                        self.thoughts.insert(
+                            event.index,
+                            Thought::Redacted {
+                                data: b.data.clone(),
+                            },
+                        );
+                    }
+                    _ => {}
+                }
                 if let Some(block) = event.content_block
                     && block.kind == "tool_use"
                 {
@@ -186,8 +222,31 @@ impl Reader {
                             ..Chunk::default()
                         });
                     }
-                    // A `thinking_delta`, a `signature_delta`, an empty one:
-                    // nothing a caller of this crate reads yet.
+                    // **The reasoning, as the model thinks it** (solid #3979):
+                    // streamed as it comes, and kept on its block for the
+                    // finish. Empty under `display: "omitted"`, where only
+                    // the signature arrives.
+                    "thinking_delta" => {
+                        if let Some(Thought::Thinking { text, .. }) =
+                            self.thoughts.get_mut(&event.index)
+                        {
+                            text.push_str(&delta.thinking);
+                        }
+                        if !delta.thinking.is_empty() {
+                            self.pending.push_back(Chunk {
+                                reasoning: delta.thinking,
+                                ..Chunk::default()
+                            });
+                        }
+                    }
+                    "signature_delta" => {
+                        if let Some(Thought::Thinking { signature, .. }) =
+                            self.thoughts.get_mut(&event.index)
+                        {
+                            signature.push_str(&delta.signature);
+                        }
+                    }
+                    // An empty delta, or a kind nobody has seen yet.
                     _ => {}
                 }
             }
@@ -225,6 +284,7 @@ impl Reader {
                             .collect();
                         self.pending.push_back(Chunk {
                             tool_calls: calls,
+                            thoughts: std::mem::take(&mut self.thoughts).into_values().collect(),
                             finish: Some(convert::finish(&reason)),
                             usage: self.reportable(),
                             ..Chunk::default()
@@ -355,6 +415,15 @@ struct WireBlock {
     id: String,
     #[serde(default)]
     name: String,
+    /// A `thinking` block's text and signature, as `content_block_start`
+    /// opens it (usually both empty, the deltas bringing them).
+    #[serde(default)]
+    thinking: String,
+    #[serde(default)]
+    signature: String,
+    /// A `redacted_thinking` block's encrypted body.
+    #[serde(default)]
+    data: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -365,6 +434,11 @@ struct WireDelta {
     text: String,
     #[serde(default)]
     partial_json: String,
+    /// A `thinking_delta`'s text, and a `signature_delta`'s signature.
+    #[serde(default)]
+    thinking: String,
+    #[serde(default)]
+    signature: String,
     #[serde(default)]
     stop_reason: Option<String>,
 }
@@ -387,8 +461,86 @@ mod tests {
             stopped: false,
             pending: VecDeque::new(),
             blocks: BTreeMap::new(),
+            thoughts: BTreeMap::new(),
             usage: Usage::default(),
         }
+    }
+
+    /// **Pin: a thinking turn streams its reasoning before the first answer
+    /// token, and hands its signed blocks out with the finish** (solid
+    /// #3979). A recorded `display: "summarized"` stream: a thinking block
+    /// whose text arrives in two deltas and whose signature in one, a
+    /// redacted block, then the text. The reasoning chunks come first; the
+    /// finish carries both blocks, in order, exactly as received.
+    #[test]
+    fn a_thinking_turn_streams_its_reasoning_first_and_keeps_its_blocks() {
+        let mut r = reader();
+        let out = events(
+            &mut r,
+            &[
+                r#"{"type":"message_start","message":{"usage":{"input_tokens":10,"output_tokens":0}}}"#,
+                r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}"#,
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"The rows are "}}"#,
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"counted."}}"#,
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig-1"}}"#,
+                r#"{"type":"content_block_stop","index":0}"#,
+                r#"{"type":"content_block_start","index":1,"content_block":{"type":"redacted_thinking","data":"opaque"}}"#,
+                r#"{"type":"content_block_stop","index":1}"#,
+                r#"{"type":"content_block_start","index":2,"content_block":{"type":"text","text":""}}"#,
+                r#"{"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"Three."}}"#,
+                r#"{"type":"content_block_stop","index":2}"#,
+                r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":20}}"#,
+                r#"{"type":"message_stop"}"#,
+            ],
+        );
+        let first_text = out.iter().position(|c| !c.delta.is_empty()).expect("text");
+        let reasoning: String = out[..first_text]
+            .iter()
+            .map(|c| c.reasoning.as_str())
+            .collect();
+        assert_eq!(reasoning, "The rows are counted.");
+        assert!(out[first_text..].iter().all(|c| c.reasoning.is_empty()));
+        let finish = out.iter().find(|c| c.finish.is_some()).expect("finish");
+        assert_eq!(
+            finish.thoughts,
+            [
+                Thought::Thinking {
+                    text: "The rows are counted.".into(),
+                    signature: "sig-1".into()
+                },
+                Thought::Redacted {
+                    data: "opaque".into()
+                }
+            ]
+        );
+    }
+
+    /// **Pin: under `display: "omitted"` the block is kept, and nothing
+    /// streams** (solid #3979): an empty thinking block with a signature
+    /// yields no reasoning chunk, and its block still rides the finish.
+    #[test]
+    fn an_omitted_thinking_block_streams_nothing_and_is_kept() {
+        let mut r = reader();
+        let out = events(
+            &mut r,
+            &[
+                r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}"#,
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig-2"}}"#,
+                r#"{"type":"content_block_stop","index":0}"#,
+                r#"{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}"#,
+                r#"{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Hi."}}"#,
+                r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#,
+            ],
+        );
+        assert!(out.iter().all(|c| c.reasoning.is_empty()), "{out:?}");
+        let finish = out.iter().find(|c| c.finish.is_some()).expect("finish");
+        assert_eq!(
+            finish.thoughts,
+            [Thought::Thinking {
+                text: String::new(),
+                signature: "sig-2".into()
+            }]
+        );
     }
 
     fn events(r: &mut Reader, data: &[&str]) -> Vec<Chunk> {

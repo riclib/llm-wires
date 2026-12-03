@@ -269,6 +269,24 @@ struct ChoiceMessage {
     content: Option<String>,
     #[serde(default)]
     tool_calls: Vec<ResponseToolCall>,
+    /// **The model's reasoning** (solid #3979), in either spelling a
+    /// compatible server uses: `reasoning` (OpenRouter, vLLM's and SGLang's
+    /// gateways) or `reasoning_content` (Ollama, DeepSeek). OpenAI's own
+    /// models send neither.
+    #[serde(default)]
+    reasoning: Option<String>,
+    #[serde(default)]
+    reasoning_content: Option<String>,
+}
+
+/// **The reasoning text of a message or a delta**, whichever field carried
+/// it (solid #3979). Both present is a server that sends one twice; the
+/// first non-empty is the text.
+pub(crate) fn reasoning_of(reasoning: Option<String>, reasoning_content: Option<String>) -> String {
+    reasoning
+        .filter(|r| !r.is_empty())
+        .or(reasoning_content)
+        .unwrap_or_default()
 }
 
 #[derive(Debug, Deserialize)]
@@ -317,6 +335,9 @@ pub(crate) fn response(text: &str) -> Result<ChatResponse> {
             images: Vec::new(),
             tool_calls: tool_calls.clone(),
             tool_call_id: None,
+            reasoning: reasoning_of(choice.message.reasoning, choice.message.reasoning_content),
+            // This wire signs nothing: there is nothing to send back.
+            thoughts: Vec::new(),
         },
         tool_calls,
         usage: resp.usage.map(usage).unwrap_or_default(),
@@ -486,6 +507,22 @@ mod tests {
             }),
             "cache_stable_prefix leaves the OpenAI request byte-identical"
         );
+    }
+
+    /// **Pin: a non-streamed answer carries its reasoning** (solid #3979),
+    /// in either spelling; one with none carries an empty string.
+    #[test]
+    fn an_answer_carries_its_reasoning_in_either_spelling() {
+        for body in [
+            r#"{"choices":[{"message":{"content":"Three","reasoning":"Counted."},"finish_reason":"stop"}]}"#,
+            r#"{"choices":[{"message":{"content":"Three","reasoning_content":"Counted."},"finish_reason":"stop"}]}"#,
+        ] {
+            let said = response(body).unwrap();
+            assert_eq!(said.message.reasoning, "Counted.", "{body}");
+            assert_eq!(said.message.content, "Three");
+        }
+        let plain = response(r#"{"choices":[{"message":{"content":"Three"}}]}"#).unwrap();
+        assert!(plain.message.reasoning.is_empty());
     }
 
     /// **`thinking` is `reasoning_effort`, and `off` is `none`** (solid

@@ -115,7 +115,7 @@ impl Reader {
         // OpenRouter-backed model.
         let mut usage = frame.usage.map(convert::usage).filter(|u| !u.is_zero());
 
-        if let Some(choice) = frame.choices.into_iter().next() {
+        if let Some(mut choice) = frame.choices.into_iter().next() {
             // Content and fragments FIRST, the finish LAST, because a frame
             // may carry both. Native OpenAI splits them; an OpenAI-compatible
             // server — ollama, a gateway — does not have to, and this wire is
@@ -123,6 +123,19 @@ impl Reader {
             // call without the fragment sitting beside the reason in the same
             // frame: `{"query":` with a `Finish::ToolCalls` next to it saying
             // the turn is ready to run. Go's order, and Go's bug.
+            // **Reasoning before the answer** (solid #3979): a compatible
+            // server streams it as `reasoning` or `reasoning_content` ahead of
+            // the content, and a frame that carries both is read in that order.
+            let reasoning = super::convert::reasoning_of(
+                choice.delta.reasoning.take(),
+                choice.delta.reasoning_content.take(),
+            );
+            if !reasoning.is_empty() {
+                self.pending.push_back(Chunk {
+                    reasoning,
+                    ..Chunk::default()
+                });
+            }
             if let Some(text) = choice.delta.content.filter(|c| !c.is_empty()) {
                 self.pending.push_back(Chunk {
                     delta: text,
@@ -273,6 +286,12 @@ struct WireDelta {
     content: Option<String>,
     #[serde(default)]
     tool_calls: Vec<WireToolCallDelta>,
+    /// The reasoning, in either spelling (solid #3979,
+    /// [`super::convert::reasoning_of`]).
+    #[serde(default)]
+    reasoning: Option<String>,
+    #[serde(default)]
+    reasoning_content: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -312,6 +331,47 @@ mod tests {
             r.frame(d).unwrap();
         }
         r.pending.drain(..).collect()
+    }
+
+    /// **Pin: a compatible server's reasoning streams ahead of the answer**
+    /// (solid #3979), in both spellings — `reasoning` (OpenRouter) and
+    /// `reasoning_content` (Ollama) — and a frame with reasoning and content
+    /// yields the reasoning first. A stream with none yields only text.
+    #[test]
+    fn reasoning_streams_ahead_of_the_answer_in_either_spelling() {
+        let mut r = reader();
+        let out = frames(
+            &mut r,
+            &[
+                r#"{"choices":[{"index":0,"delta":{"role":"assistant","reasoning":"Count "},"finish_reason":null}]}"#,
+                r#"{"choices":[{"index":0,"delta":{"reasoning_content":"the rows."},"finish_reason":null}]}"#,
+                r#"{"choices":[{"index":0,"delta":{"reasoning":"Done.","content":"Three"},"finish_reason":null}]}"#,
+                r#"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
+            ],
+        );
+        let said: Vec<(&str, &str)> = out
+            .iter()
+            .filter(|c| c.finish.is_none())
+            .map(|c| (c.reasoning.as_str(), c.delta.as_str()))
+            .collect();
+        assert_eq!(
+            said,
+            [
+                ("Count ", ""),
+                ("the rows.", ""),
+                ("Done.", ""),
+                ("", "Three")
+            ]
+        );
+        let mut plain = reader();
+        let out = frames(
+            &mut plain,
+            &[
+                r#"{"choices":[{"index":0,"delta":{"content":"Hello"},"finish_reason":null}]}"#,
+                r#"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
+            ],
+        );
+        assert!(out.iter().all(|c| c.reasoning.is_empty()), "{out:?}");
     }
 
     #[test]

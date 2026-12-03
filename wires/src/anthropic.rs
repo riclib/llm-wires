@@ -12,9 +12,14 @@
 //! streaming accumulator — the block table that turns `input_json_delta`
 //! fragments into a complete tool call.
 //!
-//! Not here, and deliberately: embeddings (Anthropic has none) and
-//! extended-thinking blocks (a `thinking` block would be a fourth content kind
-//! and a `Chunk` field nothing above this crate reads yet).
+//! **Thinking** (solid #3979): a `thinking_delta` streams as
+//! [`crate::Chunk::reasoning`], ahead of the answer; the signed blocks ride
+//! the finish as [`crate::Chunk::thoughts`] and go back, unchanged and first,
+//! on an assistant turn that carries them ([`crate::Message::thoughts`]).
+//! Where the model takes `thinking.display` (4.7 on, whose default is
+//! `omitted`) the request asks for `summarized`, so the reasoning has text.
+//!
+//! Not here, and deliberately: embeddings (Anthropic has none).
 
 mod convert;
 pub mod model;
