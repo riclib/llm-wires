@@ -54,8 +54,8 @@ pub(crate) const VERSION: &str = "2023-06-01";
 /// which cap applies is a fact about a *model* and this crate knows wires.
 pub(crate) const DEFAULT_MAX_TOKENS: u32 = 16384;
 
-const API_KEY: HeaderName = HeaderName::from_static("x-api-key");
-const VERSION_HEADER: HeaderName = HeaderName::from_static("anthropic-version");
+pub(crate) const API_KEY: HeaderName = HeaderName::from_static("x-api-key");
+pub(crate) const VERSION_HEADER: HeaderName = HeaderName::from_static("anthropic-version");
 const BETA_HEADER: HeaderName = HeaderName::from_static("anthropic-beta");
 
 /// A client for one model.

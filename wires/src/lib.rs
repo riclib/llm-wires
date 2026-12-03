@@ -139,6 +139,7 @@ mod extraction;
 mod http;
 mod image;
 mod judgement;
+mod models;
 mod openai;
 mod sse;
 #[cfg(feature = "test-support")]
@@ -167,6 +168,7 @@ pub use extraction::{
 };
 pub use image::Image;
 pub use judgement::{Answer, Judgement, Question, Verdict};
+pub use models::{ModelInfo, models};
 pub use openai::model as openai_model;
 pub use types::{
     ChatRequest, ChatResponse, Chunk, Finish, Info, Message, Replay, Role, Thinking, Tool,
