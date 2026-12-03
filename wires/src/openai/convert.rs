@@ -250,6 +250,8 @@ pub(crate) fn request(req: ChatRequest, model: &str, stream: bool) -> Request {
 #[derive(Debug, Deserialize)]
 struct Response {
     #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
     choices: Vec<Choice>,
     #[serde(default)]
     usage: Option<WireUsage>,
@@ -354,6 +356,7 @@ pub(crate) fn response(text: &str) -> Result<ChatResponse> {
             .finish_reason
             .filter(|s| !s.is_empty())
             .map(|s| Finish::parse(&s)),
+        model: resp.model.filter(|m| !m.trim().is_empty()),
     })
 }
 
@@ -516,6 +519,23 @@ mod tests {
             }),
             "cache_stable_prefix leaves the OpenAI request byte-identical"
         );
+    }
+
+    /// **Pin: an answer names the model that answered** (solid #3980): the
+    /// dated id behind an alias, as the provider sent it; an answer that
+    /// names none, or names it empty, is `None`.
+    #[test]
+    fn an_answer_names_the_model_that_answered() {
+        let said =
+            response(r#"{"model":"gpt-4o-2024-08-06","choices":[{"message":{"content":"Hi."}}]}"#)
+                .unwrap();
+        assert_eq!(said.model.as_deref(), Some("gpt-4o-2024-08-06"));
+        for body in [
+            r#"{"choices":[{"message":{"content":"Hi."}}]}"#,
+            r#"{"model":" ","choices":[{"message":{"content":"Hi."}}]}"#,
+        ] {
+            assert_eq!(response(body).unwrap().model, None, "{body}");
+        }
     }
 
     /// **Pin: a non-streamed answer carries its reasoning** (solid #3979),

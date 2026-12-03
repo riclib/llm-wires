@@ -601,6 +601,8 @@ fn tool_use_input(tc: &ToolCall) -> Result<serde_json::Value> {
 #[derive(Debug, Deserialize)]
 struct Response {
     #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
     content: Vec<ResponseBlock>,
     #[serde(default)]
     stop_reason: Option<String>,
@@ -684,6 +686,7 @@ pub(crate) fn response(text: &str) -> Result<ChatResponse> {
             .stop_reason
             .filter(|s| !s.is_empty())
             .map(|s| finish(&s)),
+        model: resp.model.filter(|m| !m.trim().is_empty()),
     })
 }
 
@@ -1045,6 +1048,21 @@ mod tests {
             response(r#"{"content":[{"type":"text","text":"Hi."}],"stop_reason":"end_turn"}"#)
                 .unwrap();
         assert_eq!(plain.message.replay, None);
+    }
+
+    /// **Pin: an answer names the model that answered** (solid #3980): the
+    /// dated id behind `-latest`, as Anthropic sent it; none is `None`.
+    #[test]
+    fn an_answer_names_the_model_that_answered() {
+        let said = response(
+            r#"{"model":"claude-sonnet-4-5-20250929","content":[{"type":"text","text":"Hi."}],"stop_reason":"end_turn"}"#,
+        )
+        .unwrap();
+        assert_eq!(said.model.as_deref(), Some("claude-sonnet-4-5-20250929"));
+        let plain =
+            response(r#"{"content":[{"type":"text","text":"Hi."}],"stop_reason":"end_turn"}"#)
+                .unwrap();
+        assert_eq!(plain.model, None);
     }
 
     #[test]
