@@ -85,6 +85,29 @@ pub(crate) fn key_header(wire: &'static str, key: &Secret, prefix: &str) -> Resu
     Ok(value)
 }
 
+/// `GET` a URL, and turn a non-2xx into [`Error::Api`] as [`post_json`]
+/// does: a list (`models`) is the one read a wire makes that has no body.
+pub(crate) async fn get_json(
+    http: &reqwest::Client,
+    url: &reqwest::Url,
+) -> Result<reqwest::Response> {
+    let resp = http.get(url.clone()).send().await?;
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(resp);
+    }
+    let request_id = request_id(resp.headers());
+    let retry_after = retry_after(resp.headers());
+    let text = resp.text().await.unwrap_or_default();
+    Err(Error::Api {
+        status: status.as_u16(),
+        message: api_message(&text, status.as_u16()),
+        code: api_code(&text),
+        request_id,
+        retry_after,
+    })
+}
+
 /// Send the body, and turn a non-2xx into [`Error::Api`] carrying the
 /// **body's** message. The request never appears in the error; the
 /// provider's request id and a 429's retry hint do, read off the response

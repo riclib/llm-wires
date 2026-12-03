@@ -150,6 +150,47 @@ pub async fn fixture(reply: Reply) -> Fixture {
     Fixture { addr, seen, gone }
 }
 
+/// A listener that answers several requests in turn, one JSON body each,
+/// each on its own connection — for a read that pages (`models`).
+pub struct Sequence {
+    addr: SocketAddr,
+    seen: Arc<Mutex<Vec<Seen>>>,
+}
+
+impl Sequence {
+    /// The OpenAI-shaped endpoint, as [`Fixture::endpoint`].
+    pub fn endpoint(&self) -> String {
+        format!("http://{}/v1", self.addr)
+    }
+
+    /// The bare host, as [`Fixture::root`].
+    pub fn root(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    /// Every request seen, in order.
+    pub fn requests(&self) -> Vec<Seen> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+/// Bind, answer one request per body in `bodies` with a 200, and close.
+pub async fn fixture_seq(bodies: &'static [&'static str]) -> Sequence {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let heard = Arc::clone(&seen);
+    tokio::spawn(async move {
+        for body in bodies {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let request = read_request(&mut sock).await;
+            heard.lock().unwrap().push(request);
+            reply_with(&mut sock, 200, body).await;
+        }
+    });
+    Sequence { addr, seen }
+}
+
 const SSE_HEAD: &str = "HTTP/1.1 200 OK\r\n\
      content-type: text/event-stream\r\n\
      transfer-encoding: chunked\r\n\
