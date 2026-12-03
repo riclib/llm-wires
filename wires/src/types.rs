@@ -379,6 +379,11 @@ pub struct ChatResponse {
     pub usage: Usage,
     /// `None` when the provider did not say. Gateways sometimes do not.
     pub finish: Option<Finish>,
+    /// **The model that answered, as the provider names it** (solid #3980):
+    /// the dated id behind an alias like `claude-sonnet-4-5-latest` or
+    /// `gpt-4o`, or a gateway's `vendor/model`. `None` when the answer did
+    /// not say.
+    pub model: Option<String>,
 }
 
 /// A streaming delta for one tool call's arguments.
