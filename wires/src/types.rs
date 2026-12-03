@@ -64,6 +64,14 @@ pub struct Message {
     /// `tool_calls`, which say the same in its words, because a signature is
     /// made over the turn as it was and a reordered turn is a different one.
     /// `None` on a turn the caller builds and on every wire that signs nothing.
+    ///
+    /// A replay is authoritative over `content` and `tool_calls` where it is
+    /// sent, so it is kept under the same privacy as the turn's text and
+    /// never edited. The Anthropic wire sends it with `drop_block`, so an
+    /// edited history costs the reasoning rather than a 400. That covers a
+    /// binding mismatch and not a damaged signature, which is still refused,
+    /// and it rides adaptive thinking only: a request with thinking off
+    /// sends the replay with no net, and the provider ignores its blocks.
     pub replay: Option<Replay>,
 }
 

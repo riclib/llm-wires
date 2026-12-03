@@ -71,6 +71,10 @@ pub(crate) struct Anthropic {
     model: String,
     /// The endpoint as the operator wrote it, for [`Info`].
     endpoint: String,
+    /// The card's own `anthropic-beta`, if it set one (B2 of llm-wires#8's
+    /// read): a request that needs a beta of its own sends both, joined,
+    /// since a request header replaces the client's default of that name.
+    beta: Option<String>,
 }
 
 impl Anthropic {
@@ -92,11 +96,16 @@ impl Anthropic {
             map.insert(VERSION_HEADER, HeaderValue::from_static(VERSION));
         }
         map.insert(API_KEY, http::key_header("anthropic", key, "")?);
+        let beta = map
+            .get(&BETA_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
         Ok(Anthropic {
             http: http::client(map)?,
             url,
             model: model.to_string(),
             endpoint: endpoint.to_string(),
+            beta,
         })
     }
 
@@ -104,11 +113,22 @@ impl Anthropic {
     /// message, in the one seat both wires share.
     ///
     /// A body that needs a beta to be read ([`convert::Request::beta`]) says
-    /// so on this request alone.
+    /// so on this request alone, after the card's own betas (the header
+    /// takes a comma list).
     async fn send(&self, body: &convert::Request) -> Result<reqwest::Response> {
         let mut headers = reqwest::header::HeaderMap::new();
         if let Some(beta) = body.beta() {
-            headers.insert(BETA_HEADER, HeaderValue::from_static(beta));
+            let value = match self.beta.as_deref().map(str::trim) {
+                Some(card) if !card.is_empty() => format!("{card},{beta}"),
+                _ => beta.to_string(),
+            };
+            headers.insert(
+                BETA_HEADER,
+                HeaderValue::try_from(value).map_err(|e| crate::Error::BadHeader {
+                    wire: "anthropic",
+                    what: format!("anthropic-beta: {e}"),
+                })?,
+            );
         }
         http::post_json_with(&self.http, &self.url, body, headers).await
     }

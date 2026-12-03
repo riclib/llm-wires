@@ -470,6 +470,45 @@ fn thinking_of(
     }
 }
 
+/// **Says, once per reason, that a thinking block sent back was dropped**
+/// (S3 of llm-wires#8's read): under `drop_block` a turn the provider would
+/// not take back costs its reasoning silently, and a loop that loses it on
+/// every pass reads exactly like one that works. The reasons are the
+/// provider's (`prefix_binding_mismatch`, `model_binding_mismatch`, …); the
+/// warning names the first time each is seen in this process. Returns the
+/// reasons found, for a pin.
+pub(crate) fn dropped(transformations: Option<&serde_json::Value>) -> Vec<String> {
+    static SAID: std::sync::OnceLock<std::sync::Mutex<std::collections::BTreeSet<String>>> =
+        std::sync::OnceLock::new();
+    let reasons: Vec<String> = transformations
+        .and_then(|t| t.as_array())
+        .into_iter()
+        .flatten()
+        .filter(|t| t.get("type").and_then(|k| k.as_str()) == Some("thinking_dropped"))
+        .map(|t| {
+            t.get("reason")
+                .and_then(|r| r.as_str())
+                .unwrap_or("unstated")
+                .to_string()
+        })
+        .collect();
+    for reason in &reasons {
+        let first = SAID
+            .get_or_init(Default::default)
+            .lock()
+            .map(|mut s| s.insert(reason.clone()))
+            .unwrap_or(false);
+        if first {
+            tracing::warn!(
+                reason = reason.as_str(),
+                "a thinking block sent back was dropped: the model went on without that \
+                 reasoning (said once per reason)"
+            );
+        }
+    }
+    reasons
+}
+
 /// A kept turn's blocks, when this wire can read them: a JSON array of
 /// objects, each with a `type`. Anything else is `None`, and the turn is
 /// rebuilt from its fields instead.
@@ -598,8 +637,11 @@ pub(crate) fn response(text: &str) -> Result<ChatResponse> {
 
     // The blocks as they came, for the turn to keep (solid #3979): read
     // again as plain JSON, so nothing this file does not model is lost.
-    let raw: Vec<serde_json::Value> = serde_json::from_str::<serde_json::Value>(text)
-        .ok()
+    let whole = serde_json::from_str::<serde_json::Value>(text).ok();
+    // A WARN and nothing else: unobservable to a pin, as on the stream.
+    dropped(whole.as_ref().and_then(|v| v.get("input_transformations")));
+    let raw: Vec<serde_json::Value> = whole
+        .as_ref()
         .and_then(|v| v.get("content").and_then(|c| c.as_array()).cloned())
         .unwrap_or_default();
     let mut content = String::new();
@@ -957,6 +999,20 @@ mod tests {
             );
             assert!(out["thinking"].get("block_binding").is_none(), "{out}");
         }
+    }
+
+    /// **Pin: a dropped thinking block is read** (S3): only a
+    /// `thinking_dropped` entry counts, its reason named; any other shape is
+    /// nothing.
+    #[test]
+    fn a_dropped_thinking_block_is_read() {
+        let t = serde_json::json!([
+            {"type": "thinking_dropped", "reason": "prefix_binding_mismatch"},
+            {"type": "something_else", "reason": "x"},
+        ]);
+        assert_eq!(dropped(Some(&t)), ["prefix_binding_mismatch"]);
+        assert!(dropped(Some(&serde_json::json!({"x": 1}))).is_empty());
+        assert!(dropped(None).is_empty());
     }
 
     /// **Pin: a non-streamed answer is kept in its order, its reasoning

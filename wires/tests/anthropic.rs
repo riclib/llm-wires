@@ -462,12 +462,29 @@ const ANSWER: &str = r#"{
 /// on this request, beside the turn, as it came.
 #[tokio::test]
 async fn a_replayed_turn_goes_with_the_binding_beta() {
+    for (card, sent) in [
+        (None, "thinking-binding-controls-2026-08-01"),
+        // **The card's own beta is kept** (B2): joined, never replaced.
+        (
+            Some("prompt-caching-2024-07-31"),
+            "prompt-caching-2024-07-31,thinking-binding-controls-2026-08-01",
+        ),
+    ] {
+        replayed_with(card, sent).await;
+    }
+}
+
+async fn replayed_with(card: Option<&str>, sent: &str) {
     let f = fixture(Reply::Json(ANSWER)).await;
+    let mut headers = BTreeMap::new();
+    if let Some(card) = card {
+        headers.insert("anthropic-beta".to_string(), card.to_string());
+    }
     let client = llm_wires::build(
         Wire::Anthropic {
             endpoint: f.root(),
             model: "claude-opus-5-5".into(),
-            headers: BTreeMap::new(),
+            headers,
         },
         Some(Secret::from("sk-ant-test-key")),
     )
@@ -495,9 +512,6 @@ async fn a_replayed_turn_goes_with_the_binding_beta() {
         .await
         .unwrap();
     let seen = f.request();
-    assert_eq!(
-        seen.header("anthropic-beta"),
-        Some("thinking-binding-controls-2026-08-01")
-    );
+    assert_eq!(seen.header("anthropic-beta"), Some(sent));
     assert_eq!(seen.json()["messages"][1]["content"], blocks);
 }

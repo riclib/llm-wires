@@ -149,7 +149,13 @@ impl Reader {
             // rather than only remembered: a caller showing cost as a turn
             // runs has the prompt's price from the first event.
             "message_start" => {
-                if let Some(u) = event.message.and_then(|m| m.usage) {
+                let Some(message) = event.message else {
+                    return Ok(());
+                };
+                // A WARN and nothing else: unobservable to a pin (#611's
+                // word), its reading pinned on `convert::dropped`.
+                convert::dropped(message.input_transformations.as_ref());
+                if let Some(u) = message.usage {
                     self.merge(u);
                     self.emit_usage();
                 }
@@ -475,6 +481,11 @@ struct WireEvent {
 struct WireMessage {
     #[serde(default)]
     usage: Option<convert::WireUsage>,
+    /// What the provider changed in the request before the model saw it
+    /// (S3 of llm-wires#8's read): a `thinking_dropped` here is a turn sent
+    /// back whose reasoning the model did not get.
+    #[serde(default)]
+    input_transformations: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -617,6 +628,7 @@ mod tests {
                 r#"{"type":"content_block_delta","index":2,"delta":{"type":"signature_delta","signature":"sig-b"}}"#,
                 r#"{"type":"content_block_stop","index":2}"#,
                 r#"{"type":"content_block_start","index":3,"content_block":{"type":"tool_use","id":"toolu_b","name":"query","input":{}}}"#,
+                r#"{"type":"content_block_delta","index":3,"delta":{"type":"input_json_delta","partial_json":"{\"z\":1,\"a\":2}"}}"#,
                 r#"{"type":"content_block_stop","index":3}"#,
                 r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"}}"#,
             ],
@@ -639,9 +651,13 @@ mod tests {
                 {"type": "thinking", "thinking": "Read the rows.", "signature": "sig-a"},
                 {"type": "tool_use", "id": "toolu_a", "name": "query", "input": {"n": 1}},
                 {"type": "thinking", "thinking": "Then the totals.", "signature": "sig-b"},
-                {"type": "tool_use", "id": "toolu_b", "name": "query", "input": {}},
+                {"type": "tool_use", "id": "toolu_b", "name": "query", "input": {"z": 1, "a": 2}},
             ])
         );
+        // **The input's keys in the model's order** (N9): `z` before `a`.
+        let finish = out.iter().find(|c| c.finish.is_some()).unwrap();
+        let text = finish.replay.as_ref().unwrap().as_json();
+        assert!(text.contains(r#"{"z":1,"a":2}"#), "{text}");
     }
 
     /// **Pin: under `display: "omitted"` the block is kept, and nothing
