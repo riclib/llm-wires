@@ -21,7 +21,7 @@
 mod convert;
 mod decisions;
 mod embeddings;
-mod model;
+pub mod model;
 mod stream;
 
 pub(crate) use decisions::Decisions;

@@ -225,7 +225,17 @@ pub(crate) fn request(req: ChatRequest, model: &str, stream: bool) -> Request {
                 kind: "function",
                 function: NamedTool { name },
             }),
-        temperature: req.temperature,
+        // **A fixed temperature is sent none** (solid #3982): the model
+        // refuses any value, so the request goes without it, said once.
+        // **Mutated** (#611): `req.temperature` alone, and `tests/openai.rs`'s
+        // `a_model_with_a_fixed_temperature_is_sent_none` is red.
+        temperature: req.temperature.filter(|_| {
+            super::model::takes_temperature(model)
+                || crate::said_once(
+                    model,
+                    "this model's temperature is fixed: the request goes without one",
+                )
+        }),
         reasoning_effort: req.thinking.and_then(|t| super::model::effort(model, t)),
         max_completion_tokens: req.max_tokens,
         stream,

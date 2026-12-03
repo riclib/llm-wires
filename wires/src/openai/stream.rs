@@ -19,6 +19,7 @@ pub(crate) fn chunks(resp: reqwest::Response) -> ChunkStream {
         done: false,
         pending: VecDeque::new(),
         calls: BTreeMap::new(),
+        finished: false,
     };
     Box::pin(futures_util::stream::unfold(reader, |mut r| async move {
         loop {
@@ -37,9 +38,29 @@ pub(crate) fn chunks(resp: reqwest::Response) -> ChunkStream {
                         return Some((Err(e), r));
                     }
                 }
-                Ok(_) => {
+                Ok(Some(_)) => {
                     r.done = true;
                     if let Err(e) = r.ended() {
+                        return Some((Err(e), r));
+                    }
+                }
+                // **The body closed with no `[DONE]`** (#3983): a turn that
+                // never said it finished did not. A provider that fails a
+                // stream may just close it (subq documents exactly that, and
+                // gateways do the same), so text that stops here is a
+                // truncated answer, and landing it as whole is the one thing
+                // the caller cannot detect. A finish frame already seen is a
+                // finished turn whose `[DONE]` alone went missing.
+                // **Mutated** (#611): treat it as `[DONE]`, and
+                // `tests/openai.rs`'s `a_stream_cut_before_it_finished_is_an_error`
+                // is red.
+                Ok(None) => {
+                    r.done = true;
+                    let ended = match r.finished {
+                        true => r.ended(),
+                        false => r.cut(),
+                    };
+                    if let Err(e) = ended {
                         return Some((Err(e), r));
                     }
                 }
@@ -63,6 +84,9 @@ struct Reader {
     pending: VecDeque<Chunk>,
     /// Tool calls under construction, by the wire's index.
     calls: BTreeMap<u32, ToolCall>,
+    /// Whether a frame carried a finish reason: what a body that closes
+    /// without `[DONE]` is judged by (#3983).
+    finished: bool,
 }
 
 impl Reader {
@@ -138,6 +162,7 @@ impl Reader {
             }
 
             if let Some(reason) = choice.finish_reason.filter(|s| !s.is_empty()) {
+                self.finished = true;
                 // Where accumulated tool calls become complete. Note what does
                 // NOT happen here: the reader is not marked done. With
                 // include_usage set the usage frame arrives AFTER this one,
@@ -165,6 +190,23 @@ impl Reader {
         Ok(())
     }
 
+    /// **A body that closed before the turn said it finished** (#3983): no
+    /// `[DONE]`, no finish reason. An error, whatever arrived before it.
+    fn cut(&mut self) -> Result<()> {
+        let calls = std::mem::take(&mut self.calls).len();
+        Err(Error::Stream {
+            message: match calls {
+                0 => "the body ended before the turn finished: no finish reason and no [DONE], \
+                      so the answer may be cut short"
+                    .to_string(),
+                n => format!(
+                    "the body ended before the turn finished, with {n} tool call(s) still \
+                     unfinished: no finish reason and no [DONE]"
+                ),
+            },
+        })
+    }
+
     /// What the end of the body means when a tool call was still being built.
     ///
     /// It is an error, not a last chunk. Arguments assembled from fragments
@@ -172,8 +214,9 @@ impl Reader {
     /// caller this feeds runs them: handing on `{"query":` as if it were an
     /// instruction is worse than saying the turn failed, and the turn *did*
     /// fail — a body that stops mid-call is a gateway that died, which the
-    /// run engine should retry rather than half-execute. Text is not treated
-    /// the same way, because partial text is partial and a tool call is not.
+    /// run engine should retry rather than half-execute. Reached only once a
+    /// finish was seen: a body that closes before any finish is [`Reader::cut`],
+    /// text or not (#3983).
     fn ended(&mut self) -> Result<()> {
         if self.calls.is_empty() {
             return Ok(());
@@ -260,6 +303,7 @@ mod tests {
             done: false,
             pending: VecDeque::new(),
             calls: BTreeMap::new(),
+            finished: false,
         }
     }
 
