@@ -12,9 +12,18 @@
 //! streaming accumulator — the block table that turns `input_json_delta`
 //! fragments into a complete tool call.
 //!
-//! Not here, and deliberately: embeddings (Anthropic has none) and
-//! extended-thinking blocks (a `thinking` block would be a fourth content kind
-//! and a `Chunk` field nothing above this crate reads yet).
+//! **Thinking** (solid #3979): a `thinking_delta` streams as
+//! [`crate::Chunk::reasoning`] as it arrives, between the answer's parts on
+//! a model that interleaves. A turn that carried thinking rides the finish
+//! whole, every block in the order the model wrote it ([`crate::Replay`]),
+//! and goes back verbatim on an assistant turn that carries it, since a
+//! signature is made over the turn as it was. Such a request asks
+//! `prefix_mismatch_behavior: "drop_block"`, under its beta, so a turn the
+//! provider will not take back costs its reasoning rather than a 400. Where
+//! the model takes `thinking.display` (4.7 on, whose default is `omitted`)
+//! the request asks for `summarized`, so the reasoning has text.
+//!
+//! Not here, and deliberately: embeddings (Anthropic has none).
 
 mod convert;
 pub mod model;
@@ -47,6 +56,7 @@ pub(crate) const DEFAULT_MAX_TOKENS: u32 = 16384;
 
 const API_KEY: HeaderName = HeaderName::from_static("x-api-key");
 const VERSION_HEADER: HeaderName = HeaderName::from_static("anthropic-version");
+const BETA_HEADER: HeaderName = HeaderName::from_static("anthropic-beta");
 
 /// A client for one model.
 ///
@@ -61,6 +71,10 @@ pub(crate) struct Anthropic {
     model: String,
     /// The endpoint as the operator wrote it, for [`Info`].
     endpoint: String,
+    /// The card's own `anthropic-beta`, if it set one (B2 of llm-wires#8's
+    /// read): a request that needs a beta of its own sends both, joined,
+    /// since a request header replaces the client's default of that name.
+    beta: Option<String>,
 }
 
 impl Anthropic {
@@ -82,18 +96,41 @@ impl Anthropic {
             map.insert(VERSION_HEADER, HeaderValue::from_static(VERSION));
         }
         map.insert(API_KEY, http::key_header("anthropic", key, "")?);
+        let beta = map
+            .get(&BETA_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
         Ok(Anthropic {
             http: http::client(map)?,
             url,
             model: model.to_string(),
             endpoint: endpoint.to_string(),
+            beta,
         })
     }
 
     /// Send the body. A non-2xx becomes `Error::Api` carrying the **body's**
     /// message, in the one seat both wires share.
+    ///
+    /// A body that needs a beta to be read ([`convert::Request::beta`]) says
+    /// so on this request alone, after the card's own betas (the header
+    /// takes a comma list).
     async fn send(&self, body: &convert::Request) -> Result<reqwest::Response> {
-        http::post_json(&self.http, &self.url, body).await
+        let mut headers = reqwest::header::HeaderMap::new();
+        if let Some(beta) = body.beta() {
+            let value = match self.beta.as_deref().map(str::trim) {
+                Some(card) if !card.is_empty() => format!("{card},{beta}"),
+                _ => beta.to_string(),
+            };
+            headers.insert(
+                BETA_HEADER,
+                HeaderValue::try_from(value).map_err(|e| crate::Error::BadHeader {
+                    wire: "anthropic",
+                    what: format!("anthropic-beta: {e}"),
+                })?,
+            );
+        }
+        http::post_json_with(&self.http, &self.url, body, headers).await
     }
 }
 

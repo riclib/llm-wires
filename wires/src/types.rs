@@ -9,9 +9,10 @@
 use crate::{Error, Image, Result};
 
 /// Who a message is from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Role {
     System,
+    #[default]
     User,
     Assistant,
     /// The result of a tool call, answering [`Message::tool_call_id`].
@@ -35,7 +36,10 @@ impl Role {
 /// `openai::convert::WireMessage`, which omits `content` entirely on an
 /// assistant turn that is only tool calls — a rule this struct could not
 /// carry and would misstate if it tried.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Default` is an empty user turn, so a caller that builds one field by field
+/// is not broken by the next field this struct gains.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Message {
     pub role: Role,
     pub content: String,
@@ -47,6 +51,48 @@ pub struct Message {
     pub tool_calls: Vec<ToolCall>,
     /// Set on a `tool` turn: which call this answers.
     pub tool_call_id: Option<String>,
+    /// **What the model reasoned before this assistant turn, as text**
+    /// (solid #3979): Anthropic's summarised thinking, or the `reasoning` /
+    /// `reasoning_content` an OpenAI-compatible server sends, blocks joined
+    /// by a blank line. Empty when the model sent none. Read, never sent:
+    /// a wire sends [`Message::replay`] back, not this.
+    pub reasoning: String,
+    /// **The assistant turn exactly as the wire returned it** (solid #3979),
+    /// when it carried signed thinking: every content block in order —
+    /// thinking, text and tool calls interleaved as the model wrote them. A
+    /// wire that has one sends it back verbatim in place of `content` and
+    /// `tool_calls`, which say the same in its words, because a signature is
+    /// made over the turn as it was and a reordered turn is a different one.
+    /// `None` on a turn the caller builds and on every wire that signs nothing.
+    ///
+    /// A replay is authoritative over `content` and `tool_calls` where it is
+    /// sent, so it is kept under the same privacy as the turn's text and
+    /// never edited. The Anthropic wire sends it with `drop_block`, so an
+    /// edited history costs the reasoning rather than a 400. That covers a
+    /// binding mismatch and not a damaged signature, which is still refused,
+    /// and it rides adaptive thinking only: a request with thinking off
+    /// sends the replay with no net, and the provider ignores its blocks.
+    pub replay: Option<Replay>,
+}
+
+/// **An assistant turn as its wire returned it** (solid #3979): opaque, and
+/// kept as JSON text so a caller can store it between the passes of a tool
+/// loop ([`Replay::as_json`], [`Replay::from_json`]) and hand it back
+/// unchanged. Only the wire that made it reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Replay(String);
+
+impl Replay {
+    /// The turn as JSON text, to keep.
+    pub fn as_json(&self) -> &str {
+        &self.0
+    }
+
+    /// A kept turn, handed back. Not checked here: a wire that cannot read
+    /// it rebuilds the turn from `content` and `tool_calls` instead.
+    pub fn from_json(json: impl Into<String>) -> Replay {
+        Replay(json.into())
+    }
 }
 
 impl Message {
@@ -70,6 +116,7 @@ impl Message {
             images: Vec::new(),
             tool_calls: Vec::new(),
             tool_call_id: Some(tool_call_id.into()),
+            ..Message::default()
         }
     }
 
@@ -80,7 +127,15 @@ impl Message {
             images: Vec::new(),
             tool_calls: Vec::new(),
             tool_call_id: None,
+            ..Message::default()
         }
+    }
+
+    /// An assistant turn with the replay it came with, to send back in a
+    /// tool loop as it was.
+    pub fn with_replay(mut self, replay: Option<Replay>) -> Message {
+        self.replay = replay;
+        self
     }
 
     /// An assistant turn that asked for tools; the content may be empty.
@@ -342,6 +397,18 @@ pub struct ToolCallDelta {
 pub struct Chunk {
     /// Incremental text.
     pub delta: String,
+    /// **Incremental reasoning** (solid #3979): what the model thinks, as it
+    /// thinks it — usually ahead of the answer, and between its parts on a
+    /// model that interleaves (Opus 5.5 writes its notes between tool calls
+    /// as thinking). A new block's text starts with a blank line. Empty on a
+    /// chunk that carries none, and on every chunk of a model that streams no
+    /// reasoning text.
+    pub reasoning: String,
+    /// **The turn as the wire returned it**, emitted once with the finish
+    /// frame as [`Chunk::tool_calls`] are, when it carried signed thinking:
+    /// for the caller to send back on the next request of a tool loop
+    /// ([`Message::replay`]).
+    pub replay: Option<Replay>,
     /// Complete tool calls, emitted once with the finish frame.
     pub tool_calls: Vec<ToolCall>,
     /// One argument fragment, as it arrives.

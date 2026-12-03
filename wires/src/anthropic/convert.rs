@@ -20,8 +20,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ChatRequest, ChatResponse, Error, Finish, Message, Result, Role, Thinking, ToolCall, Usage,
-    http,
+    ChatRequest, ChatResponse, Error, Finish, Message, Replay, Result, Role, Thinking, ToolCall,
+    Usage, http,
 };
 
 use super::DEFAULT_MAX_TOKENS;
@@ -58,10 +58,61 @@ pub(crate) struct Request {
     stream: bool,
 }
 
+impl Request {
+    /// The `anthropic-beta` this body needs, if any: [`BINDING_BETA`] when a
+    /// turn goes back with its thinking.
+    pub(crate) fn beta(&self) -> Option<&'static str> {
+        self.thinking
+            .as_ref()
+            .and_then(|t| t.block_binding.as_ref())
+            .map(|_| BINDING_BETA)
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct ThinkingMode {
     #[serde(rename = "type")]
     kind: &'static str,
+    /// **`summarized`, where the model takes it** (solid #3979): from 4.7
+    /// the default is `omitted`, which streams thinking blocks with no text,
+    /// and a caller that shows the reasoning shows nothing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    display: Option<&'static str>,
+    /// **`drop_block` beside a turn sent back as it came** (solid #3979, S2
+    /// of llm-wires#8's read): a block the provider will not take back — a
+    /// prefix the caller edited, a turn the model cannot read — is dropped,
+    /// the request going on without that reasoning as it did before any was
+    /// sent, rather than refused with a 400. Rides [`BINDING_BETA`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    block_binding: Option<BlockBinding>,
+}
+
+#[derive(Debug, Serialize)]
+struct BlockBinding {
+    prefix_mismatch_behavior: &'static str,
+}
+
+/// The beta [`ThinkingMode::block_binding`] needs, on a request that carries
+/// it and no other.
+pub(crate) const BINDING_BETA: &str = "thinking-binding-controls-2026-08-01";
+
+impl ThinkingMode {
+    fn disabled() -> ThinkingMode {
+        ThinkingMode {
+            kind: "disabled",
+            display: None,
+            block_binding: None,
+        }
+    }
+
+    /// Adaptive, asking for the reasoning's text where `model` can be asked.
+    fn adaptive(model: &str) -> ThinkingMode {
+        ThinkingMode {
+            kind: "adaptive",
+            display: super::model::takes_display(model).then_some("summarized"),
+            block_binding: None,
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -109,7 +160,22 @@ impl CacheControl {
 #[derive(Debug, Serialize)]
 struct WireMessage {
     role: &'static str,
-    content: Vec<Block>,
+    content: Content,
+}
+
+/// A turn's content: built here, or sent back exactly as the wire returned
+/// it ([`Replay`], solid #3979).
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum Content {
+    Blocks(Vec<Block>),
+    Verbatim(Vec<serde_json::Value>),
+}
+
+impl From<Vec<Block>> for Content {
+    fn from(blocks: Vec<Block>) -> Content {
+        Content::Blocks(blocks)
+    }
 }
 
 /// A content block on the way out. One enum rather than three structs so a
@@ -183,6 +249,8 @@ pub(crate) fn request(req: ChatRequest, model: &str, stream: bool) -> Result<Req
     let volatile = req.system_volatile;
 
     let mut messages: Vec<WireMessage> = Vec::new();
+    // Whether a turn went back as it came, so its thinking is checked.
+    let mut replayed = false;
     for (i, m) in req.messages.into_iter().enumerate() {
         match m.role {
             Role::System => {
@@ -217,10 +285,24 @@ pub(crate) fn request(req: ChatRequest, model: &str, stream: bool) -> Result<Req
                 content.push(Block::Text { text: m.content });
                 messages.push(WireMessage {
                     role: "user",
-                    content,
+                    content: content.into(),
                 });
             }
             Role::Assistant => {
+                // **The turn as it came, when there is one** (solid #3979,
+                // B1 of llm-wires#8's read): every block in the order the
+                // model wrote it, thinking interleaved with its text and calls,
+                // because a signature is made over the turn as it was. One
+                // this wire cannot read is rebuilt from the fields below, its
+                // thinking dropped, as before there was any.
+                if let Some(blocks) = m.replay.as_ref().and_then(verbatim) {
+                    replayed = true;
+                    messages.push(WireMessage {
+                        role: "assistant",
+                        content: Content::Verbatim(blocks),
+                    });
+                    continue;
+                }
                 let has_calls = !m.tool_calls.is_empty();
                 let mut content = Vec::with_capacity(m.tool_calls.len() + 1);
                 // The same sentence, and its one exception: an assistant turn
@@ -239,7 +321,7 @@ pub(crate) fn request(req: ChatRequest, model: &str, stream: bool) -> Result<Req
                 }
                 messages.push(WireMessage {
                     role: "assistant",
-                    content,
+                    content: content.into(),
                 });
             }
             Role::Tool => {
@@ -253,18 +335,15 @@ pub(crate) fn request(req: ChatRequest, model: &str, stream: bool) -> Result<Req
                     content: m.content,
                 };
                 match messages.last_mut() {
-                    Some(last)
-                        if last.role == "user"
-                            && last
-                                .content
-                                .iter()
-                                .all(|b| matches!(b, Block::ToolResult { .. })) =>
-                    {
-                        last.content.push(block);
+                    Some(WireMessage {
+                        role: "user",
+                        content: Content::Blocks(last),
+                    }) if last.iter().all(|b| matches!(b, Block::ToolResult { .. })) => {
+                        last.push(block);
                     }
                     _ => messages.push(WireMessage {
                         role: "user",
-                        content: vec![block],
+                        content: vec![block].into(),
                     }),
                 }
             }
@@ -308,7 +387,14 @@ pub(crate) fn request(req: ChatRequest, model: &str, stream: bool) -> Result<Req
         system.push(TextBlock::new(volatile));
     }
 
-    let (thinking, output_config) = thinking_of(model, req.thinking);
+    let (mut thinking, output_config) = thinking_of(model, req.thinking);
+    // The fallback for a turn sent back as it came: adaptive is the one mode
+    // that takes it, and the only one a replayed turn comes from.
+    if replayed && let Some(mode) = thinking.as_mut().filter(|t| t.kind == "adaptive") {
+        mode.block_binding = Some(BlockBinding {
+            prefix_mismatch_behavior: "drop_block",
+        });
+    }
     Ok(Request {
         model: model.to_string(),
         max_tokens: req.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
@@ -348,9 +434,18 @@ fn thinking_of(
     thinking: Option<Thinking>,
 ) -> (Option<ThinkingMode>, Option<OutputConfig>) {
     match thinking {
-        None => (None, None),
+        // **Unset is the model's default, and a model that thinks by default
+        // is asked for the text of it** (solid #3979): `adaptive` is that
+        // default's own wire value, so the only change is `display`. A model
+        // whose default is not to think is sent nothing, as before.
+        None => {
+            match super::model::thinks_by_default(model) && super::model::takes_display(model) {
+                true => (Some(ThinkingMode::adaptive(model)), None),
+                false => (None, None),
+            }
+        }
         Some(Thinking::Off) => match super::model::takes_thinking_off(model) {
-            true => (Some(ThinkingMode { kind: "disabled" }), None),
+            true => (Some(ThinkingMode::disabled()), None),
             false => {
                 said_once(
                     model,
@@ -363,8 +458,7 @@ fn thinking_of(
             let effort = super::model::takes_effort(model).then(|| OutputConfig {
                 effort: level.as_str(),
             });
-            let mode =
-                super::model::takes_adaptive(model).then_some(ThinkingMode { kind: "adaptive" });
+            let mode = super::model::takes_adaptive(model).then(|| ThinkingMode::adaptive(model));
             if effort.is_none() && mode.is_none() {
                 said_once(
                     model,
@@ -374,6 +468,90 @@ fn thinking_of(
             (mode, effort)
         }
     }
+}
+
+/// **Says, once per reason, that a thinking block sent back was dropped**
+/// (S3 of llm-wires#8's read): under `drop_block` a turn the provider would
+/// not take back costs its reasoning silently, and a loop that loses it on
+/// every pass reads exactly like one that works. The reasons are the
+/// provider's (`prefix_binding_mismatch`, `model_binding_mismatch`, …); the
+/// warning names the first time each is seen in this process. Returns the
+/// reasons found, for a pin.
+pub(crate) fn dropped(transformations: Option<&serde_json::Value>) -> Vec<String> {
+    static SAID: std::sync::OnceLock<std::sync::Mutex<std::collections::BTreeSet<String>>> =
+        std::sync::OnceLock::new();
+    let reasons: Vec<String> = transformations
+        .and_then(|t| t.as_array())
+        .into_iter()
+        .flatten()
+        .filter(|t| t.get("type").and_then(|k| k.as_str()) == Some("thinking_dropped"))
+        .map(|t| {
+            t.get("reason")
+                .and_then(|r| r.as_str())
+                .unwrap_or("unstated")
+                .to_string()
+        })
+        .collect();
+    for reason in &reasons {
+        let first = SAID
+            .get_or_init(Default::default)
+            .lock()
+            .map(|mut s| s.insert(reason.clone()))
+            .unwrap_or(false);
+        if first {
+            tracing::warn!(
+                reason = reason.as_str(),
+                "a thinking block sent back was dropped: the model went on without that \
+                 reasoning (said once per reason)"
+            );
+        }
+    }
+    reasons
+}
+
+/// A kept turn's blocks, when this wire can read them: a JSON array of
+/// objects, each with a `type`. Anything else is `None`, and the turn is
+/// rebuilt from its fields instead.
+fn verbatim(replay: &Replay) -> Option<Vec<serde_json::Value>> {
+    let blocks: Vec<serde_json::Value> = serde_json::from_str(replay.as_json()).ok()?;
+    blocks
+        .iter()
+        .all(|b| b.get("type").is_some_and(|t| t.is_string()))
+        .then_some(blocks)
+        .filter(|b| !b.is_empty())
+}
+
+/// **The turn to keep, out of its blocks in order** (solid #3979): `None`
+/// unless it carried thinking, since a turn without any gains nothing from
+/// going back as it came. A thinking block with no signature — one a
+/// `max_tokens` cut mid-thought — is left out (N4 of llm-wires#8's read):
+/// it would go back as a signature the provider refuses.
+pub(crate) fn replay_of(blocks: Vec<serde_json::Value>) -> Option<Replay> {
+    let kind = |b: &serde_json::Value| {
+        b.get("type")
+            .and_then(|t| t.as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+    let blocks: Vec<serde_json::Value> = blocks
+        .into_iter()
+        .filter(|b| {
+            kind(b) != "thinking"
+                || b.get("signature")
+                    .and_then(|s| s.as_str())
+                    .is_some_and(|s| !s.is_empty())
+        })
+        .filter(|b| {
+            kind(b) != "text"
+                || b.get("text")
+                    .and_then(|t| t.as_str())
+                    .is_some_and(|t| !t.is_empty())
+        })
+        .collect();
+    blocks
+        .iter()
+        .any(|b| matches!(kind(b).as_str(), "thinking" | "redacted_thinking"))
+        .then(|| Replay::from_json(serde_json::Value::Array(blocks).to_string()))
 }
 
 use crate::said_once;
@@ -442,6 +620,10 @@ struct ResponseBlock {
     name: String,
     #[serde(default)]
     input: Option<serde_json::Value>,
+    /// A `thinking` block's text (solid #3979). The block itself, signature
+    /// and all, is kept from the raw JSON ([`replay_of`]).
+    #[serde(default)]
+    thinking: String,
 }
 
 /// A completed turn.
@@ -453,11 +635,23 @@ pub(crate) fn response(text: &str) -> Result<ChatResponse> {
     let resp: Response = serde_json::from_str(text)
         .map_err(|e| Error::Decode(format!("{e} in {}", http::clip(text))))?;
 
+    // The blocks as they came, for the turn to keep (solid #3979): read
+    // again as plain JSON, so nothing this file does not model is lost.
+    let whole = serde_json::from_str::<serde_json::Value>(text).ok();
+    // A WARN and nothing else: unobservable to a pin, as on the stream.
+    dropped(whole.as_ref().and_then(|v| v.get("input_transformations")));
+    let raw: Vec<serde_json::Value> = whole
+        .as_ref()
+        .and_then(|v| v.get("content").and_then(|c| c.as_array()).cloned())
+        .unwrap_or_default();
     let mut content = String::new();
     let mut tool_calls: Vec<ToolCall> = Vec::new();
+    let mut reasoning: Vec<String> = Vec::new();
     for block in resp.content {
         match block.kind.as_str() {
             "text" => content.push_str(&block.text),
+            // The reasoning's text, a block to a paragraph (solid #3979).
+            "thinking" if !block.thinking.is_empty() => reasoning.push(block.thinking),
             "tool_use" => tool_calls.push(ToolCall {
                 id: block.id,
                 name: block.name,
@@ -468,8 +662,8 @@ pub(crate) fn response(text: &str) -> Result<ChatResponse> {
                     .map(|v| v.to_string())
                     .unwrap_or_else(|| "{}".into()),
             }),
-            // A thinking block, or a kind nobody has seen yet: not an error.
-            // A wire that adds a block type must not end a turn with one.
+            // A kind nobody has seen yet: not an error. A wire that adds a
+            // block type must not end a turn with one.
             _ => {}
         }
     }
@@ -481,6 +675,8 @@ pub(crate) fn response(text: &str) -> Result<ChatResponse> {
             images: Vec::new(),
             tool_calls: tool_calls.clone(),
             tool_call_id: None,
+            reasoning: reasoning.join("\n\n"),
+            replay: replay_of(raw),
         },
         tool_calls,
         usage: resp.usage.map(usage).unwrap_or_default(),
@@ -735,6 +931,122 @@ mod tests {
         );
     }
 
+    /// **Pin: a turn goes back as it came** (solid #3979, B1 of
+    /// llm-wires#8's read). An assistant turn with a replay of an
+    /// interleaved answer — `[thinking, tool_use, thinking, tool_use]` —
+    /// sends those blocks verbatim and in that order, not rebuilt from its
+    /// fields; and the request carries the net (S2): `drop_block` on the
+    /// adaptive thinking, and the beta that reads it.
+    #[test]
+    fn a_turn_with_a_replay_goes_back_as_it_came() {
+        let blocks = serde_json::json!([
+            {"type": "thinking", "thinking": "Read the rows.", "signature": "sig-a"},
+            {"type": "tool_use", "id": "toolu_a", "name": "query", "input": {"n": 1}},
+            {"type": "thinking", "thinking": "", "signature": "sig-b"},
+            {"type": "tool_use", "id": "toolu_b", "name": "query", "input": {}},
+        ]);
+        let calls = vec![
+            ToolCall {
+                id: "toolu_a".into(),
+                name: "query".into(),
+                arguments: r#"{"n":1}"#.into(),
+            },
+            ToolCall {
+                id: "toolu_b".into(),
+                name: "query".into(),
+                arguments: "{}".into(),
+            },
+        ];
+        let turn = |replay: Option<Replay>| ChatRequest {
+            messages: vec![
+                Message::user("count"),
+                Message::assistant("")
+                    .with_tool_calls(calls.clone())
+                    .with_replay(replay),
+                Message::tool("toolu_a", "3"),
+                Message::tool("toolu_b", "4"),
+            ],
+            ..ChatRequest::default()
+        };
+        let req = request(
+            turn(Some(Replay::from_json(blocks.to_string()))),
+            "claude-opus-5-5",
+            true,
+        )
+        .unwrap();
+        assert_eq!(req.beta(), Some(BINDING_BETA));
+        let out = serde_json::to_value(&req).unwrap();
+        assert_eq!(out["messages"][1]["content"], blocks);
+        assert_eq!(
+            out["thinking"]["block_binding"],
+            serde_json::json!({"prefix_mismatch_behavior": "drop_block"})
+        );
+        // The results that follow still fold into one user turn.
+        assert_eq!(out["messages"][2]["content"].as_array().unwrap().len(), 2);
+
+        // No replay, or one this wire cannot read: rebuilt, no thinking,
+        // no net, no beta.
+        for replay in [None, Some(Replay::from_json("not json"))] {
+            let req = request(turn(replay), "claude-opus-5-5", true).unwrap();
+            assert_eq!(req.beta(), None);
+            let out = serde_json::to_value(&req).unwrap();
+            assert_eq!(
+                out["messages"][1]["content"],
+                serde_json::json!([
+                    {"type": "tool_use", "id": "toolu_a", "name": "query", "input": {"n": 1}},
+                    {"type": "tool_use", "id": "toolu_b", "name": "query", "input": {}},
+                ])
+            );
+            assert!(out["thinking"].get("block_binding").is_none(), "{out}");
+        }
+    }
+
+    /// **Pin: a dropped thinking block is read** (S3): only a
+    /// `thinking_dropped` entry counts, its reason named; any other shape is
+    /// nothing.
+    #[test]
+    fn a_dropped_thinking_block_is_read() {
+        let t = serde_json::json!([
+            {"type": "thinking_dropped", "reason": "prefix_binding_mismatch"},
+            {"type": "something_else", "reason": "x"},
+        ]);
+        assert_eq!(dropped(Some(&t)), ["prefix_binding_mismatch"]);
+        assert!(dropped(Some(&serde_json::json!({"x": 1}))).is_empty());
+        assert!(dropped(None).is_empty());
+    }
+
+    /// **Pin: a non-streamed answer is kept in its order, its reasoning
+    /// joined** (solid #3979): the replay is the content blocks as they came,
+    /// interleaved; the reasoning is each thinking block's text, a blank line
+    /// between; and an answer with no thinking keeps no replay.
+    #[test]
+    fn an_answer_is_kept_in_order_and_its_reasoning_read() {
+        let said = response(
+            r#"{"content":[{"type":"thinking","thinking":"Rows.","signature":"sig-1"},
+                {"type":"text","text":"Counting."},
+                {"type":"thinking","thinking":"Totals.","signature":"sig-2"},
+                {"type":"tool_use","id":"toolu_a","name":"query","input":{}}],
+                "stop_reason":"tool_use"}"#,
+        )
+        .unwrap();
+        assert_eq!(said.message.content, "Counting.");
+        assert_eq!(said.message.reasoning, "Rows.\n\nTotals.");
+        let kept: serde_json::Value =
+            serde_json::from_str(said.message.replay.as_ref().unwrap().as_json()).unwrap();
+        let kinds: Vec<&str> = kept
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(kinds, ["thinking", "text", "thinking", "tool_use"]);
+        assert_eq!(kept[2]["signature"], "sig-2");
+        let plain =
+            response(r#"{"content":[{"type":"text","text":"Hi."}],"stop_reason":"end_turn"}"#)
+                .unwrap();
+        assert_eq!(plain.message.replay, None);
+    }
+
     #[test]
     fn the_cache_breakpoint_lands_on_the_last_system_block_and_the_last_tool() {
         let tools = |n: usize| {
@@ -962,7 +1274,7 @@ mod tests {
         let high = sent("claude-opus-5-5", Some(Thinking::High), None);
         assert_eq!(
             high["thinking"],
-            serde_json::json!({"type": "adaptive"}),
+            serde_json::json!({"type": "adaptive", "display": "summarized"}),
             "{high}"
         );
         assert_eq!(
@@ -981,6 +1293,38 @@ mod tests {
             off46["temperature"], 0.0,
             "off keeps a 4.6's temperature: {off46}"
         );
+        // **The reasoning's text is asked for** (solid #3979): an unset
+        // `thinking` on a model that thinks by default is its own default,
+        // `adaptive`, with `display: summarized`; a 4.x that does not think
+        // by default is sent nothing; a 4.6 that thinks is not sent `display`
+        // (it summarises by default), and a 4.7 is.
+        let unset55 = sent("claude-opus-5-5", None, None);
+        assert_eq!(
+            unset55["thinking"],
+            serde_json::json!({"type": "adaptive", "display": "summarized"}),
+            "{unset55}"
+        );
+        assert!(unset55.get("output_config").is_none(), "{unset55}");
+        // The boundary is 5.0, not 5.5 (N6): the first 5s think by default.
+        for five in ["claude-opus-5", "claude-sonnet-5"] {
+            assert_eq!(
+                sent(five, None, None)["thinking"]["type"],
+                "adaptive",
+                "{five}"
+            );
+        }
+        let unset48 = sent("claude-opus-4-8", None, None);
+        assert!(
+            unset48.get("thinking").is_none(),
+            "4.8 is not turned on: {unset48}"
+        );
+        assert_eq!(
+            low46["thinking"],
+            serde_json::json!({"type": "adaptive"}),
+            "{low46}"
+        );
+        let low47 = sent("claude-opus-4-7", Some(Thinking::Low), None);
+        assert_eq!(low47["thinking"]["display"], "summarized", "{low47}");
         let opus45 = sent("claude-opus-4-5", Some(Thinking::Medium), None);
         assert_eq!(opus45["output_config"]["effort"], "medium", "{opus45}");
         assert!(

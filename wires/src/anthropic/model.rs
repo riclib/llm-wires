@@ -76,6 +76,23 @@ pub fn takes_effort(model: &str) -> bool {
     }
 }
 
+/// **Whether `model` takes `thinking.display`** (solid #3979): from Claude
+/// 4.7, where the default became `omitted` (thinking blocks stream with no
+/// text) and `summarized` asks for the reasoning's summary. 4.6 and earlier
+/// return the summary by default and are sent nothing new.
+pub fn takes_display(model: &str) -> bool {
+    matches!(generation(model), Some((family, version)) if !family.is_empty() && version >= (4, 7))
+}
+
+/// **Whether `model` thinks when `thinking` is left out** (solid #3979):
+/// Opus 5, Sonnet 5 and every Claude after them (the 5.5 line, Fable and
+/// Mythos) think adaptively by default, where 4.x ran without thinking. Only
+/// then may an unset `thinking` be sent as `adaptive` — its own default — to
+/// carry `display`; a model whose default is not to think is never turned on.
+pub fn thinks_by_default(model: &str) -> bool {
+    matches!(generation(model), Some((family, version)) if !family.is_empty() && version >= (5, 0))
+}
+
 /// **Whether `model` thinks adaptively** — `thinking: {"type": "adaptive"}`,
 /// its depth set by the effort (#3783): every Claude from 4.6 on. The 4.5
 /// line and before think only on a manual `budget_tokens`, which this wire

@@ -23,7 +23,10 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls-no-p
 rustls.workspace = true
 rustls-native-certs.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+# `preserve_order` (N9 of llm-wires#8's read): a turn sent back as it came
+# keeps its tool inputs' keys in the model's order, for every user of the
+# crate and not only one that turns it on itself.
+serde_json = { workspace = true, features = ["preserve_order"] }
 thiserror.workspace = true
 tokio = { workspace = true, optional = true, features = ["net", "io-util", "time"] }
 
