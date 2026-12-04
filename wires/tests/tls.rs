@@ -87,6 +87,12 @@ async fn a_turn_goes_over_tls_with_the_alpn_list_this_crate_offers() {
     // **And the key exchange it offered, off the wire** (solid #4004, S2 of
     // llm-wires#12's read): hybrid post-quantum first, X25519 beside it for a
     // server without ML-KEM — the bytes of the ClientHello, not the config.
+    // **And what it agreed is told** (solid #4020): the handshake's group,
+    // as `tls_agreed` reports it and the log says it.
+    assert_eq!(
+        llm_wires::tls_agreed("localhost").as_deref(),
+        Some("X25519MLKEM768")
+    );
     let named = groups.lock().unwrap().clone().expect("a ClientHello");
     assert_eq!(
         named.first(),
