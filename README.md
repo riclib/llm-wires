@@ -308,6 +308,11 @@ was `ring`, always; it has no ML-KEM.
   One that installs a provider with no ML-KEM group gets classical key
   exchange, and the crate says so once at WARN. `llm_wires::tls_groups()`
   names the groups a wire offers, in order.
+- **What each endpoint agreed is logged** (0.13.1): the first time a host
+  agrees a key exchange group, and whenever it changes, at INFO through
+  `tracing` ("TLS key exchange with api.example.com: X25519MLKEM768"), with
+  "classical" said where there is no ML-KEM. `llm_wires::tls_agreed(host)`
+  answers the same.
 - **FIPS** needs nothing here: enable `rustls/fips` and install the FIPS
   provider as the default, and the wires use it.
 - **Semver:** 0.12 because feature unification can change a downstream

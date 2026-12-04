@@ -77,7 +77,121 @@ pub(crate) fn client_config() -> Result<rustls::ClientConfig> {
     // config through untouched, unlike its own branch, which fills the ALPN
     // list in for you. Delete it and there is no h2 at all.
     cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    // **What the endpoint agreed is said** (solid #4020): the first time a
+    // host agrees a key exchange group, and whenever it moves, at INFO, so a
+    // TLS-inspecting proxy answering classically for a provider is a line in
+    // the caller's log. The store is rustls's own default, listened to.
+    cfg.resumption = rustls::client::Resumption::store(Arc::new(Observed(Arc::new(
+        rustls::client::ClientSessionMemoryCache::new(256),
+    ))));
     Ok(cfg)
+}
+
+/// **The key exchange group `host` last agreed**, as a wire's handshake
+/// told it (solid #4020); `None` before one has.
+pub fn agreed(host: &str) -> Option<String> {
+    seen().lock().ok()?.get(host).cloned()
+}
+
+fn seen() -> &'static std::sync::Mutex<std::collections::HashMap<String, String>> {
+    static SEEN: OnceLock<std::sync::Mutex<std::collections::HashMap<String, String>>> =
+        OnceLock::new();
+    SEEN.get_or_init(Default::default)
+}
+
+/// Says `host` agreed `group`, once per host and group.
+fn said(host: &rustls::pki_types::ServerName<'_>, group: &str, classical: bool) {
+    let host = match host {
+        rustls::pki_types::ServerName::DnsName(d) => d.as_ref().to_string(),
+        rustls::pki_types::ServerName::IpAddress(ip) => std::net::IpAddr::from(*ip).to_string(),
+        other => format!("{other:?}"),
+    };
+    let Ok(mut map) = seen().lock() else { return };
+    if map.get(&host).map(String::as_str) == Some(group) {
+        return;
+    }
+    if map.len() >= 4096 {
+        map.clear();
+    }
+    map.insert(host.clone(), group.to_string());
+    drop(map);
+    match classical {
+        true => tracing::info!(
+            host,
+            group,
+            "TLS key exchange with {host}: {group}, classical (no ML-KEM: this connection has no \
+             post-quantum protection)"
+        ),
+        false => tracing::info!(host, group, "TLS key exchange with {host}: {group}"),
+    }
+}
+
+/// Whether `group` is ML-KEM, alone or hybrid.
+fn post_quantum_group(group: rustls::NamedGroup) -> bool {
+    use rustls::NamedGroup;
+    matches!(
+        group,
+        NamedGroup::X25519MLKEM768
+            | NamedGroup::secp256r1MLKEM768
+            | NamedGroup::MLKEM768
+            | NamedGroup::MLKEM1024
+    )
+}
+
+/// rustls's session store, listened to: `set_kx_hint` is told the group a
+/// server chose once a TLS 1.3 handshake is finished.
+#[derive(Debug)]
+struct Observed(Arc<dyn rustls::client::ClientSessionStore>);
+
+impl rustls::client::ClientSessionStore for Observed {
+    fn set_kx_hint(
+        &self,
+        server_name: rustls::pki_types::ServerName<'static>,
+        group: rustls::NamedGroup,
+    ) {
+        said(
+            &server_name,
+            &format!("{group:?}"),
+            !post_quantum_group(group),
+        );
+        self.0.set_kx_hint(server_name, group)
+    }
+    fn kx_hint(
+        &self,
+        server_name: &rustls::pki_types::ServerName<'_>,
+    ) -> Option<rustls::NamedGroup> {
+        self.0.kx_hint(server_name)
+    }
+    fn set_tls12_session(
+        &self,
+        server_name: rustls::pki_types::ServerName<'static>,
+        value: rustls::client::Tls12ClientSessionValue,
+    ) {
+        said(&server_name, "TLS 1.2 ECDHE", true);
+        self.0.set_tls12_session(server_name, value)
+    }
+    fn tls12_session(
+        &self,
+        server_name: &rustls::pki_types::ServerName<'_>,
+    ) -> Option<rustls::client::Tls12ClientSessionValue> {
+        self.0.tls12_session(server_name)
+    }
+    fn remove_tls12_session(&self, server_name: &rustls::pki_types::ServerName<'static>) {
+        self.0.remove_tls12_session(server_name)
+    }
+    fn insert_tls13_ticket(
+        &self,
+        server_name: rustls::pki_types::ServerName<'static>,
+        value: rustls::client::Tls13ClientSessionValue,
+    ) {
+        self.0.insert_tls13_ticket(server_name, value)
+    }
+    fn take_tls13_ticket(
+        &self,
+        server_name: &rustls::pki_types::ServerName<'static>,
+    ) -> Option<rustls::client::Tls13ClientSessionValue> {
+        self.0.take_tls13_ticket(server_name)
+    }
 }
 
 /// The box's trust store, read once per process.
