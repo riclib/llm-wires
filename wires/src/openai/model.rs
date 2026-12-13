@@ -88,6 +88,17 @@ pub(crate) fn effort(model: &str, thinking: Thinking) -> Option<&'static str> {
     Some(word)
 }
 
+/// **A Claude behind OpenRouter** (solid #4377): an id OpenRouter names
+/// `anthropic/…` (or `~anthropic/…`, its moving alias). Anthropic caches only
+/// what a request marks, and OpenRouter passes a content part's `cache_control`
+/// through to it, so on this wire these are the models a breakpoint is sent
+/// to. Every other model caches a prefix on its own, or not at all, and is
+/// sent none.
+pub(crate) fn caches_by_breakpoint(model: &str) -> bool {
+    let id = model.trim().to_ascii_lowercase();
+    id.starts_with("anthropic/") || id.starts_with("~anthropic/")
+}
+
 #[cfg(test)]
 mod tests {
     use super::effort;

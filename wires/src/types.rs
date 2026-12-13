@@ -285,10 +285,12 @@ pub struct ChatRequest {
     /// placement it already had for those messages.
     pub system_volatile: String,
     /// Ask the provider to cache the stable prefix (system prompt + tool
-    /// definitions). Only Anthropic acts on it — OpenAI and its compatibles
-    /// cache prefixes server-side with no flag — so on the OpenAI wire this
-    /// is read and deliberately ignored, and the request is byte-identical
-    /// either way.
+    /// definitions). Anthropic's wire acts on it, and so does the OpenAI wire
+    /// for a Claude behind OpenRouter (`anthropic/…`, solid #4377), as content
+    /// parts' `cache_control`, with a breakpoint on the transcript's last turn
+    /// once there is more than one. OpenAI and its other compatibles cache
+    /// prefixes server-side with no flag, so for them it is read and ignored,
+    /// and the request is byte-identical either way.
     pub cache_stable_prefix: bool,
 }
 
