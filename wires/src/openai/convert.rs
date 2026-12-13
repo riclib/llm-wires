@@ -249,11 +249,12 @@ pub(crate) fn request(req: ChatRequest, model: &str, stream: bool) -> Request {
 
     if transcript {
         // The last turn that has text to carry it: an assistant turn of tool
-        // calls alone has none, and Anthropic refuses a breakpoint on an empty
-        // block.
+        // calls alone has none, nor an image sent with no words, and
+        // Anthropic refuses a breakpoint on an empty block.
         if let Some(last) = messages[first_turn..].iter_mut().rev().find(|m| {
             matches!(&m.content, Some(Content::Text(t)) if !t.is_empty())
-                || matches!(&m.content, Some(Content::Parts(_)))
+                || matches!(&m.content, Some(Content::Parts(p))
+                    if matches!(p.last(), Some(Part::Text { text, .. }) if !text.is_empty()))
         }) {
             last.content = match last.content.take() {
                 Some(Content::Text(text)) => Some(Content::Parts(vec![Part::Text {
@@ -605,6 +606,25 @@ mod tests {
         assert!(out["messages"][2].get("content").is_none(), "{out}");
         assert_eq!(
             out["messages"][1]["content"][0]["cache_control"]["type"], "ephemeral",
+            "{out}"
+        );
+
+        // An image sent with no words has no text to carry it either (#17's
+        // read, N3): the turn before it is marked, never an empty part.
+        // **Mutated** (#611): the `Parts` arm back to any parts, red.
+        let mut pictured = a_tool_loop(true);
+        pictured.messages.truncate(1);
+        pictured
+            .messages
+            .push(Message::user("").with_images([crate::Image::from_bytes("image/png", b"png")]));
+        let out = json(request(pictured, "anthropic/claude-sonnet-5.5", false));
+        assert_eq!(out.to_string().matches("cache_control").count(), 2, "{out}");
+        assert_eq!(
+            out["messages"][1]["content"][0]["cache_control"]["type"], "ephemeral",
+            "{out}"
+        );
+        assert!(
+            !out["messages"][2].to_string().contains("cache_control"),
             "{out}"
         );
     }
