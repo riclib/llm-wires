@@ -83,8 +83,22 @@ enum Part {
     #[serde(rename = "image_url")]
     ImageUrl { image_url: ImageUrl },
     #[serde(rename = "text")]
-    Text { text: String },
+    Text {
+        text: String,
+        /// A breakpoint, sent only to a Claude behind OpenRouter (solid #4377).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
+    },
 }
+
+/// OpenRouter's spelling of Anthropic's breakpoint, on a content part.
+#[derive(Debug, Clone, Copy, Serialize)]
+struct CacheControl {
+    #[serde(rename = "type")]
+    kind: &'static str,
+}
+
+const EPHEMERAL: CacheControl = CacheControl { kind: "ephemeral" };
 
 #[derive(Debug, Serialize)]
 struct ImageUrl {
@@ -133,28 +147,64 @@ struct NamedTool {
 
 /// The request, ready to serialize.
 ///
-/// `cache_stable_prefix` is read and ignored here on purpose: OpenAI and its
-/// compatibles cache a stable prefix server-side with no flag, so honouring it
-/// would mean sending something the wire does not have. Anthropic's arm is
-/// where it becomes a `cache_control` breakpoint.
+/// **`cache_stable_prefix` is acted on for a Claude behind OpenRouter alone**
+/// (solid #4377, [`super::model::caches_by_breakpoint`]). OpenAI and its
+/// compatibles cache a stable prefix server-side with no flag, so for them it
+/// is read and ignored and the request is byte-identical either way. Anthropic
+/// caches only what is marked, and OpenRouter carries a content part's
+/// `cache_control` through, so for an `anthropic/…` model it is two
+/// breakpoints, as content parts:
+///
+/// - **the stable system text**, its own part ahead of the volatile one, so
+///   the tools and the system prompt are read from cache across requests
+///   (Anthropic's prefix runs tools, system, messages: OpenRouter documents
+///   no `cache_control` on a tool, and none is needed for the tools to be in
+///   the cached prefix);
+/// - **the last message, once there is more than one** (solid #4151's R3,
+///   measured on #4377): an agent's tool loop re-sends the whole transcript on
+///   every pass, so the next pass reads it from cache. A one-message request (a
+///   `complete:` over a varying row) is marked only at the system, so it pays
+///   no cache write on text it will not send again.
 pub(crate) fn request(req: ChatRequest, model: &str, stream: bool) -> Request {
+    let mark = req.cache_stable_prefix && super::model::caches_by_breakpoint(model);
+    let transcript = mark && req.messages.len() > 1;
     let mut messages = Vec::with_capacity(req.messages.len() + 1);
     // This wire has no system field: the system prompt is the first message,
     // the stable part leading so the server-side prefix match reaches past
     // it, and the volatile part after one blank line.
-    let system = [req.system, req.system_volatile]
-        .into_iter()
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    if !system.is_empty() {
+    if mark && !req.system.is_empty() {
+        let mut parts = vec![Part::Text {
+            text: req.system,
+            cache_control: Some(EPHEMERAL),
+        }];
+        if !req.system_volatile.is_empty() {
+            parts.push(Part::Text {
+                text: req.system_volatile,
+                cache_control: None,
+            });
+        }
         messages.push(WireMessage {
             role: Role::System.as_str(),
-            content: Some(Content::Text(system)),
+            content: Some(Content::Parts(parts)),
             tool_calls: Vec::new(),
             tool_call_id: None,
         });
+    } else {
+        let system = [req.system, req.system_volatile]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        if !system.is_empty() {
+            messages.push(WireMessage {
+                role: Role::System.as_str(),
+                content: Some(Content::Text(system)),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            });
+        }
     }
+    let first_turn = messages.len();
     for m in req.messages {
         let has_calls = !m.tool_calls.is_empty();
         messages.push(WireMessage {
@@ -175,7 +225,10 @@ pub(crate) fn request(req: ChatRequest, model: &str, stream: bool) -> Request {
                         },
                     })
                     .collect();
-                parts.push(Part::Text { text: m.content });
+                parts.push(Part::Text {
+                    text: m.content,
+                    cache_control: None,
+                });
                 Some(Content::Parts(parts))
             },
             tool_calls: m
@@ -192,6 +245,31 @@ pub(crate) fn request(req: ChatRequest, model: &str, stream: bool) -> Request {
                 .collect(),
             tool_call_id: m.tool_call_id,
         });
+    }
+
+    if transcript {
+        // The last turn that has text to carry it: an assistant turn of tool
+        // calls alone has none, nor an image sent with no words, and
+        // Anthropic refuses a breakpoint on an empty block.
+        if let Some(last) = messages[first_turn..].iter_mut().rev().find(|m| {
+            matches!(&m.content, Some(Content::Text(t)) if !t.is_empty())
+                || matches!(&m.content, Some(Content::Parts(p))
+                    if matches!(p.last(), Some(Part::Text { text, .. }) if !text.is_empty()))
+        }) {
+            last.content = match last.content.take() {
+                Some(Content::Text(text)) => Some(Content::Parts(vec![Part::Text {
+                    text,
+                    cache_control: Some(EPHEMERAL),
+                }])),
+                Some(Content::Parts(mut parts)) => {
+                    if let Some(Part::Text { cache_control, .. }) = parts.last_mut() {
+                        *cache_control = Some(EPHEMERAL);
+                    }
+                    Some(Content::Parts(parts))
+                }
+                None => None,
+            };
+        }
     }
 
     let has_tools = !req.tools.is_empty();
@@ -378,6 +456,10 @@ pub(crate) struct WireUsage {
 struct PromptDetails {
     #[serde(default)]
     cached_tokens: u32,
+    /// OpenRouter's count of tokens written to a Claude's cache (solid #4377);
+    /// absent from OpenAI's own answer, which bills no write.
+    #[serde(default)]
+    cache_write_tokens: u32,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -387,14 +469,16 @@ struct CompletionDetails {
 }
 
 /// The one seat for this wire's counters, shared by the blocking and the
-/// streaming path. `cache_creation` stays 0: OpenAI does not bill a cache
-/// write separately, so there is no number to report.
+/// streaming path. `cache_creation` is OpenRouter's `cache_write_tokens`, which
+/// a Claude behind it reports (solid #4377); OpenAI bills no write and sends
+/// none, so it stays 0 there.
 pub(crate) fn usage(u: WireUsage) -> Usage {
+    let prompt = u.prompt_tokens_details.unwrap_or_default();
     Usage {
         input: u.prompt_tokens,
         output: u.completion_tokens,
-        cached: u.prompt_tokens_details.unwrap_or_default().cached_tokens,
-        cache_creation: 0,
+        cached: prompt.cached_tokens,
+        cache_creation: prompt.cache_write_tokens,
         reasoning: u
             .completion_tokens_details
             .unwrap_or_default()
@@ -409,6 +493,161 @@ mod tests {
 
     fn json(req: Request) -> serde_json::Value {
         serde_json::to_value(req).unwrap()
+    }
+
+    /// A tool loop's second pass: a question, a call, its result.
+    fn a_tool_loop(cache: bool) -> ChatRequest {
+        ChatRequest {
+            messages: vec![
+                Message::user("which deals closed?"),
+                Message::assistant("").with_tool_calls(vec![ToolCall {
+                    id: "call_1".into(),
+                    name: "sql".into(),
+                    arguments: "{}".into(),
+                }]),
+                Message::tool("call_1", "3 rows"),
+            ],
+            tools: vec![Tool {
+                name: "sql".into(),
+                description: "read the lake".into(),
+                parameters: serde_json::json!({"type": "object"}),
+            }],
+            system: "the skill and the catalog".into(),
+            system_volatile: "now: 21:00".into(),
+            cache_stable_prefix: cache,
+            ..ChatRequest::default()
+        }
+    }
+
+    /// **A Claude behind OpenRouter is sent two breakpoints** (solid #4377): the
+    /// stable system text, its own part ahead of the volatile one, and the
+    /// transcript's last turn; none on a tool, none anywhere else. **Mutated**
+    /// (#611): `mark` without `caches_by_breakpoint`, the other-model half red;
+    /// `transcript` set false, red; the system arm's `EPHEMERAL` → `None`, red.
+    #[test]
+    fn a_claude_behind_openrouter_is_sent_two_breakpoints() {
+        let out = json(request(
+            a_tool_loop(true),
+            "anthropic/claude-sonnet-5.5",
+            false,
+        ));
+        let mark = serde_json::json!({"type": "ephemeral"});
+        assert_eq!(
+            out["messages"][0]["content"],
+            serde_json::json!([
+                {"type": "text", "text": "the skill and the catalog", "cache_control": mark},
+                {"type": "text", "text": "now: 21:00"},
+            ]),
+            "{out}"
+        );
+        assert_eq!(
+            out["messages"][3]["content"],
+            serde_json::json!([{"type": "text", "text": "3 rows", "cache_control": mark}]),
+            "{out}"
+        );
+        assert_eq!(
+            out["messages"][1]["content"], "which deals closed?",
+            "{out}"
+        );
+        assert!(out["tools"][0].get("cache_control").is_none(), "{out}");
+        assert_eq!(out.to_string().matches("cache_control").count(), 2, "{out}");
+
+        // OpenRouter's moving alias is the same Claude.
+        let alias = json(request(
+            a_tool_loop(true),
+            "~anthropic/claude-sonnet-latest",
+            false,
+        ));
+        assert_eq!(
+            alias.to_string().matches("cache_control").count(),
+            2,
+            "{alias}"
+        );
+
+        // Any other model, and `prompt_cache: false`, are sent what they always were.
+        for (model, cache) in [
+            ("openai/gpt-5.1", true),
+            ("gpt-4o", true),
+            ("qwen3.6", true),
+            ("anthropic/claude-sonnet-5.5", false),
+        ] {
+            let sent = json(request(a_tool_loop(cache), model, false));
+            assert!(
+                !sent.to_string().contains("cache_control"),
+                "{model}: {sent}"
+            );
+            assert_eq!(
+                sent["messages"][0]["content"], "the skill and the catalog\n\nnow: 21:00",
+                "{model}"
+            );
+        }
+    }
+
+    /// **One message is marked at the system alone** (solid #4377): a
+    /// `complete:` over a row it will not send again pays no cache write on
+    /// it. And a transcript whose last turn is tool calls alone carries its
+    /// breakpoint on the turn before. **Mutated** (#611): `len() > 1` → `> 0`,
+    /// red; the text-only `find` → the last message, red.
+    #[test]
+    fn one_message_is_marked_at_the_system_alone() {
+        let mut one = a_tool_loop(true);
+        one.messages.truncate(1);
+        let out = json(request(one, "anthropic/claude-sonnet-5.5", false));
+        assert_eq!(out.to_string().matches("cache_control").count(), 1, "{out}");
+        assert_eq!(
+            out["messages"][1]["content"], "which deals closed?",
+            "{out}"
+        );
+
+        let mut calling = a_tool_loop(true);
+        calling.messages.truncate(2);
+        let out = json(request(calling, "anthropic/claude-sonnet-5.5", false));
+        assert_eq!(out.to_string().matches("cache_control").count(), 2, "{out}");
+        assert!(out["messages"][2].get("content").is_none(), "{out}");
+        assert_eq!(
+            out["messages"][1]["content"][0]["cache_control"]["type"], "ephemeral",
+            "{out}"
+        );
+
+        // An image sent with no words has no text to carry it either (#17's
+        // read, N3): the turn before it is marked, never an empty part.
+        // **Mutated** (#611): the `Parts` arm back to any parts, red.
+        let mut pictured = a_tool_loop(true);
+        pictured.messages.truncate(1);
+        pictured
+            .messages
+            .push(Message::user("").with_images([crate::Image::from_bytes("image/png", b"png")]));
+        let out = json(request(pictured, "anthropic/claude-sonnet-5.5", false));
+        assert_eq!(out.to_string().matches("cache_control").count(), 2, "{out}");
+        assert_eq!(
+            out["messages"][1]["content"][0]["cache_control"]["type"], "ephemeral",
+            "{out}"
+        );
+        assert!(
+            !out["messages"][2].to_string().contains("cache_control"),
+            "{out}"
+        );
+    }
+
+    /// **The writes a Claude behind OpenRouter reports are counted** (solid
+    /// #4377): `cache_write_tokens` is `cache_creation`, beside the reads.
+    /// OpenAI's own answer has none and stays 0. **Mutated** (#611):
+    /// `cache_creation: 0` again, red.
+    #[test]
+    fn openrouters_cache_writes_are_counted() {
+        let u: WireUsage = serde_json::from_value(serde_json::json!({
+            "prompt_tokens": 20000, "completion_tokens": 300,
+            "prompt_tokens_details": {"cached_tokens": 18000, "cache_write_tokens": 1500}
+        }))
+        .unwrap();
+        let u = usage(u);
+        assert_eq!((u.input, u.cached, u.cache_creation), (20000, 18000, 1500));
+        let plain: WireUsage = serde_json::from_value(serde_json::json!({
+            "prompt_tokens": 10, "completion_tokens": 2,
+            "prompt_tokens_details": {"cached_tokens": 8}
+        }))
+        .unwrap();
+        assert_eq!(usage(plain).cache_creation, 0);
     }
 
     #[test]

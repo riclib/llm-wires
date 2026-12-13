@@ -46,9 +46,13 @@ or a "deployment" is; those belong to whoever is calling.
   **dropping the stream drops the response body** — which is what closes the
   connection. There is nothing to remember to call.
 - **Prefix caching where it exists.** `cache_stable_prefix` marks the system
-  prompt and tool definitions. Anthropic acts on it; OpenAI caches prefixes
-  server-side with no flag, so on that wire it is read and deliberately
-  ignored, and the request is byte-identical either way.
+  prompt and tool definitions. Anthropic acts on it, and so does the OpenAI
+  wire for a Claude behind OpenRouter (`anthropic/…`): the stable system text
+  as a content part with `cache_control`, and the transcript's last turn once
+  there is more than one, with OpenRouter's `cache_write_tokens` read as the
+  write. OpenAI and its other compatibles cache prefixes server-side with no
+  flag, so for them it is read and ignored, and the request is byte-identical
+  either way.
 - **A stable system prompt and a volatile one.** `system` is what stays the
   same bytes across requests; `system_volatile` is what changes — a clock, the
   record in hand. Anthropic sends it as a block of its own after the

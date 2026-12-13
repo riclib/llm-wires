@@ -285,10 +285,12 @@ pub struct ChatRequest {
     /// placement it already had for those messages.
     pub system_volatile: String,
     /// Ask the provider to cache the stable prefix (system prompt + tool
-    /// definitions). Only Anthropic acts on it — OpenAI and its compatibles
-    /// cache prefixes server-side with no flag — so on the OpenAI wire this
-    /// is read and deliberately ignored, and the request is byte-identical
-    /// either way.
+    /// definitions). Anthropic's wire acts on it, and so does the OpenAI wire
+    /// for a Claude behind OpenRouter (`anthropic/…`, solid #4377), as content
+    /// parts' `cache_control`, with a breakpoint on the transcript's last turn
+    /// once there is more than one. OpenAI and its other compatibles cache
+    /// prefixes server-side with no flag, so for them it is read and ignored,
+    /// and the request is byte-identical either way.
     pub cache_stable_prefix: bool,
 }
 
@@ -343,19 +345,27 @@ impl Finish {
 /// What one call cost.
 ///
 /// The asymmetry to know, because it is not a bug: on the OpenAI wire `input`
-/// already **includes** `cached` — the cached part is a discounted subset. On
-/// Anthropic's, `input` **excludes** it and `cached` is added on top. Each
-/// call is billed as reported, so a sum over calls is right either way; the
-/// difference only matters when explaining the numbers to an operator.
+/// already **includes** `cached`: the cached part is a discounted subset. On
+/// Anthropic's, `input` **excludes** it and `cached` is added on top.
+///
+/// **And on the OpenAI wire `input` includes `cache_creation` too**, where
+/// there is one: an `anthropic/…` model there (0.14.0, solid #4377) reports
+/// its writes, and the prompt count holds them beside the reads (live on
+/// OpenRouter: 9752 in, 9750 written, 2 read fresh). So a caller pricing
+/// each part at its own rate takes both `cached` and `cache_creation` off
+/// `input` on this wire, or a written token is billed at the input rate
+/// and again at the write rate. On Anthropic's wire nothing comes off.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Usage {
     pub input: u32,
     pub output: u32,
     /// Prompt cache READ — a hit, billed at a discount.
     pub cached: u32,
-    /// Prompt cache WRITE — populating the cache, billed above input rate.
-    /// Anthropic only; stays 0 on the OpenAI wire, which does not bill it
-    /// separately.
+    /// Prompt cache WRITE: populating the cache, billed above the input rate.
+    /// Reported on Anthropic's wire, and on the OpenAI wire for an
+    /// `anthropic/…` model (`prompt_tokens_details.cache_write_tokens`, inside
+    /// `input` there, as above). OpenAI's own models bill no write, so it stays
+    /// 0 for them.
     pub cache_creation: u32,
     /// Reasoning tokens, for the models that report them.
     pub reasoning: u32,
