@@ -42,12 +42,13 @@ impl Embeddings {
         model: &str,
         headers: &Headers,
         key: &Secret,
+        opts: &crate::Options,
     ) -> Result<Embeddings> {
         let url = http::join(endpoint, "embeddings", None)?;
         let mut map = http::extra("openai", headers)?;
         map.insert(AUTHORIZATION, http::key_header("openai", key, "Bearer ")?);
         Ok(Embeddings {
-            http: http::client(map)?,
+            http: http::client(map, opts)?,
             url,
             model: model.to_string(),
             endpoint: endpoint.to_string(),
@@ -64,6 +65,7 @@ impl Embeddings {
         deployment: &str,
         api_version: &str,
         key: &Secret,
+        opts: &crate::Options,
     ) -> Result<Embeddings> {
         let path = format!("openai/deployments/{deployment}/embeddings");
         let url = http::join(endpoint, &path, Some(("api-version", api_version)))?;
@@ -73,7 +75,7 @@ impl Embeddings {
             http::key_header("azure", key, "")?,
         );
         Ok(Embeddings {
-            http: http::client(map)?,
+            http: http::client(map, opts)?,
             url,
             model: deployment.to_string(),
             endpoint: endpoint.to_string(),
@@ -360,6 +362,7 @@ mod tests {
             "text-embedding-3-small",
             &Headers::new(),
             &Secret::from("sk-live-do-not-log-me"),
+            &crate::Options::default(),
         )
         .unwrap()
     }

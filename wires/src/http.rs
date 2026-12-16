@@ -38,6 +38,46 @@ pub(crate) fn join(
     Ok(url)
 }
 
+/// **How long a client waits** ([`crate::build_with`] and its siblings).
+///
+/// `connect` bounds reaching the host: a dead endpoint fails in seconds,
+/// not in the operating system's minutes. `idle` bounds every wait for the
+/// next bytes, the first byte of the answer included, so a provider that
+/// stops sending mid-stream fails rather than holding the turn for ever;
+/// a slow local model that thinks before its first token may need it
+/// longer. Neither bounds a whole answer: a long one that keeps sending is
+/// never cut.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Options {
+    pub connect: Duration,
+    pub idle: Duration,
+}
+
+impl Default for Options {
+    /// 10 s to connect, 300 s between bytes.
+    fn default() -> Options {
+        Options {
+            connect: Duration::from_secs(10),
+            idle: Duration::from_secs(300),
+        }
+    }
+}
+
+impl Options {
+    /// The same, waiting `idle` between bytes.
+    pub fn idle(mut self, idle: Duration) -> Options {
+        self.idle = idle;
+        self
+    }
+
+    /// The same, waiting `connect` to reach the host.
+    pub fn connect(mut self, connect: Duration) -> Options {
+        self.connect = connect;
+        self
+    }
+}
+
 /// The client, with the auth and gateway headers as defaults so that every
 /// request — blocking and streaming — carries them without a second seat.
 ///
@@ -46,10 +86,12 @@ pub(crate) fn join(
 /// card's own headers would go on to whatever host a 3xx named, and a 307 or
 /// 308 sends the prompt again with them. A provider's API does not redirect
 /// its callers; a 3xx is [`Error::Redirect`], naming where it pointed.
-pub(crate) fn client(defaults: HeaderMap) -> Result<reqwest::Client> {
+pub(crate) fn client(defaults: HeaderMap, opts: &Options) -> Result<reqwest::Client> {
     reqwest::Client::builder()
         .use_preconfigured_tls(tls::client_config()?)
         .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(opts.connect)
+        .read_timeout(opts.idle)
         .default_headers(defaults)
         .build()
         .map_err(Error::from)

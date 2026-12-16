@@ -81,12 +81,13 @@ impl Decisions {
         model: &str,
         headers: &Headers,
         key: &Secret,
+        opts: &crate::Options,
     ) -> Result<Decisions> {
         let url = http::join(endpoint, "decisions", None)?;
         let mut map = http::extra(WIRE, headers)?;
         map.insert(AUTHORIZATION, http::key_header(WIRE, key, "Bearer ")?);
         Ok(Decisions {
-            http: http::client(map)?,
+            http: http::client(map, opts)?,
             url,
             model: model.to_string(),
             endpoint: endpoint.to_string(),
@@ -485,6 +486,7 @@ mod tests {
             "gpt-6-luna",
             &Headers::new(),
             &Secret::from("sk-do-not-log-me"),
+            &crate::Options::default(),
         )
         .unwrap();
         let shown = format!("{c:?}");

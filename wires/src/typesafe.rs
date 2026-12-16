@@ -75,6 +75,7 @@ impl TypeSafe {
         model: &str,
         headers: &Headers,
         key: &Secret,
+        opts: &crate::Options,
     ) -> Result<TypeSafe> {
         let url = http::join(endpoint, "v1/systemone", None)?;
         let mut map = http::extra(WIRE, headers)?;
@@ -90,7 +91,7 @@ impl TypeSafe {
         }
         map.insert(AUTHORIZATION, http::key_header(WIRE, key, "Bearer ")?);
         Ok(TypeSafe {
-            http: http::client(map)?,
+            http: http::client(map, opts)?,
             wire: WIRE,
             images_header: true,
             url,
@@ -114,6 +115,7 @@ impl TypeSafe {
         model: &str,
         headers: &Headers,
         key: &Secret,
+        opts: &crate::Options,
     ) -> Result<TypeSafe> {
         let url = http::join(endpoint, "decisions", None)?;
         let mut map = http::extra(OPENROUTER, headers)?;
@@ -124,7 +126,7 @@ impl TypeSafe {
         }
         map.insert(AUTHORIZATION, http::key_header(OPENROUTER, key, "Bearer ")?);
         Ok(TypeSafe {
-            http: http::client(map)?,
+            http: http::client(map, opts)?,
             wire: OPENROUTER,
             images_header: false,
             url,
@@ -180,6 +182,7 @@ mod tests {
             "jev-latest",
             &Headers::new(),
             &Secret::from("ts-do-not-log-me"),
+            &crate::Options::default(),
         )
         .unwrap();
         let shown = format!("{c:?}");

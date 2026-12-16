@@ -33,6 +33,9 @@ pub enum Reply {
     Sse(&'static [&'static str]),
     /// The same event forever, until the client goes away.
     SseForever(&'static str),
+    /// A `text/event-stream` head and these events, then silence with the
+    /// socket held open: a provider that stopped sending without closing.
+    SseThenSilence(&'static [&'static str]),
 }
 
 /// What the listener saw.
@@ -137,6 +140,17 @@ pub async fn fixture(reply: Reply) -> Fixture {
                 }
                 sock.write_all(b"0\r\n\r\n").await.unwrap();
                 drain(&mut sock).await;
+            }
+            Reply::SseThenSilence(events) => {
+                sock.write_all(SSE_HEAD.as_bytes()).await.unwrap();
+                for e in events {
+                    sock.write_all(http_chunk(e).as_bytes()).await.unwrap();
+                    sock.flush().await.unwrap();
+                }
+                // Held open, saying nothing, until the client gives up.
+                let mut sink = [0u8; 64];
+                let _ = tokio::time::timeout(Duration::from_secs(30), sock.read(&mut sink)).await;
+                left.notify_one();
             }
             Reply::SseForever(event) => {
                 sock.write_all(SSE_HEAD.as_bytes()).await.unwrap();

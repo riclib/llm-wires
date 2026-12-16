@@ -89,6 +89,7 @@ impl Anthropic {
         model: &str,
         headers: &Headers,
         key: &Secret,
+        opts: &crate::Options,
     ) -> Result<Anthropic> {
         let url = http::join(endpoint, "v1/messages", None)?;
         let mut map = http::extra("anthropic", headers)?;
@@ -101,7 +102,7 @@ impl Anthropic {
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
         Ok(Anthropic {
-            http: http::client(map)?,
+            http: http::client(map, opts)?,
             url,
             model: model.to_string(),
             endpoint: endpoint.to_string(),
@@ -181,6 +182,7 @@ mod tests {
             "claude-sonnet-4",
             &Headers::new(),
             &Secret::from("sk-ant-do-not-log-me"),
+            &crate::Options::default(),
         )
         .unwrap();
         let shown = format!("{c:?}");
