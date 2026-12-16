@@ -40,9 +40,16 @@ pub(crate) fn join(
 
 /// The client, with the auth and gateway headers as defaults so that every
 /// request — blocking and streaming — carries them without a second seat.
+///
+/// **It follows no redirect.** reqwest's default follows ten, and takes only
+/// `Authorization` off when the host changes: `x-api-key`, `Api-Key` and a
+/// card's own headers would go on to whatever host a 3xx named, and a 307 or
+/// 308 sends the prompt again with them. A provider's API does not redirect
+/// its callers; a 3xx is [`Error::Redirect`], naming where it pointed.
 pub(crate) fn client(defaults: HeaderMap) -> Result<reqwest::Client> {
     reqwest::Client::builder()
         .use_preconfigured_tls(tls::client_config()?)
+        .redirect(reqwest::redirect::Policy::none())
         .default_headers(defaults)
         .build()
         .map_err(Error::from)
@@ -52,6 +59,10 @@ pub(crate) fn client(defaults: HeaderMap) -> Result<reqwest::Client> {
 /// card that needs fixing, so it is refused here rather than dropped: a
 /// gateway that needs a header does not work without it, and a silent drop
 /// makes that a 401 nobody can explain.
+///
+/// Each value is marked sensitive, as a key is ([`key_header`]): a card's
+/// header may be a gateway's key resolved from `secret:`, and this crate
+/// cannot tell which.
 pub(crate) fn extra(wire: &'static str, headers: &Headers) -> Result<HeaderMap> {
     let mut map = HeaderMap::with_capacity(headers.len());
     for (k, v) in headers {
@@ -59,10 +70,11 @@ pub(crate) fn extra(wire: &'static str, headers: &Headers) -> Result<HeaderMap> 
             wire,
             what: format!("header name {k:?}: {e}"),
         })?;
-        let value = HeaderValue::try_from(v.as_str()).map_err(|e| Error::BadHeader {
+        let mut value = HeaderValue::try_from(v.as_str()).map_err(|e| Error::BadHeader {
             wire,
             what: format!("header {k}: {e}"),
         })?;
+        value.set_sensitive(true);
         map.insert(name, value);
     }
     Ok(map)
@@ -95,6 +107,9 @@ pub(crate) async fn get_json(
     let status = resp.status();
     if status.is_success() {
         return Ok(resp);
+    }
+    if let Some(e) = redirected(&resp) {
+        return Err(e);
     }
     let request_id = request_id(resp.headers());
     let retry_after = retry_after(resp.headers());
@@ -139,6 +154,9 @@ pub(crate) async fn post_json_with<B: Serialize + ?Sized>(
     if status.is_success() {
         return Ok(resp);
     }
+    if let Some(e) = redirected(&resp) {
+        return Err(e);
+    }
     let request_id = request_id(resp.headers());
     let retry_after = retry_after(resp.headers());
     let text = resp.text().await.unwrap_or_default();
@@ -148,6 +166,26 @@ pub(crate) async fn post_json_with<B: Serialize + ?Sized>(
         code: api_code(&text),
         request_id,
         retry_after,
+    })
+}
+
+/// **A 3xx, which is not followed** ([`client`]): its status, and the host
+/// its `Location` named, resolved against the URL asked. The host and never
+/// the URL: a path or a query may carry what the redirect was handing out.
+fn redirected(resp: &reqwest::Response) -> Option<Error> {
+    let status = resp.status();
+    if !status.is_redirection() {
+        return None;
+    }
+    let to = resp
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|l| resp.url().join(l).ok())
+        .and_then(|u| u.host_str().map(str::to_string));
+    Some(Error::Redirect {
+        status: status.as_u16(),
+        to,
     })
 }
 
@@ -337,6 +375,20 @@ pub(crate) fn clip(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    /// **Pin: a card's header is marked sensitive, as a key is**, so
+    /// `http`'s `Debug` prints `Sensitive` for it. **Mutated**: the mark
+    /// dropped — red.
+    #[test]
+    fn a_cards_header_is_sensitive() {
+        let mut headers = crate::Headers::new();
+        headers.insert("x-gateway-key".into(), "gw-resolved-secret".into());
+        let map = extra("openai", &headers).unwrap();
+        let value = map.get("x-gateway-key").unwrap();
+        assert!(value.is_sensitive());
+        assert!(!format!("{map:?}").contains("gw-resolved-secret"));
+    }
+
     use super::*;
 
     #[test]
