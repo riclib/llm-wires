@@ -221,6 +221,17 @@ const PASSING: &[&str] = &[
     "timeout_error",
 ];
 
+/// **A refusal no wait helps**, whatever its status: OpenAI's
+/// `insufficient_quota` arrives as a 429, and the account stays out of
+/// credit however long the caller waits.
+const SPENT: &[&str] = &["insufficient_quota"];
+
+/// The statuses a provider sends for a failure that may pass: 408, 409, 429
+/// and 5xx.
+fn passes(status: u16) -> bool {
+    matches!(status, 408 | 409 | 429 | 500..=599)
+}
+
 impl Error {
     /// The provider's code for a refusal, when it gave one; `None` for every
     /// other error, and for a refusal that named none.
@@ -235,11 +246,14 @@ impl Error {
     ///
     /// - the provider's `x-should-retry`, when it sent one;
     /// - else the status: 408, 409, 429 and 5xx are worth it; every other
-    ///   (400, 401, 403, 404, 422…) is not;
+    ///   (400, 401, 403, 404, 422…) is not; and a code no wait helps
+    ///   (`insufficient_quota`, a 429) is not, whatever the status;
     /// - an error mid-stream by its type: a provider's own failure
     ///   (`overloaded_error`, `api_error`, `rate_limit_error`,
     ///   `server_error`, `timeout_error`) is worth it, any other is not; a
-    ///   body that broke off with no error of its own is worth it;
+    ///   type that is a number (`429`, `502`, as some gateways name it) goes
+    ///   by the status rule; a body that broke off with no error of its own
+    ///   is worth it;
     /// - a socket or a timeout is worth it;
     /// - everything else is the request's or the card's, and is not: a
     ///   missing key, a bad header, a redirect, a reply that does not parse.
@@ -251,14 +265,27 @@ impl Error {
                 status,
                 should_retry,
                 retry_after,
+                code,
                 ..
             } => (
-                should_retry.unwrap_or(matches!(*status, 408 | 409 | 429 | 500..=599)),
+                should_retry.unwrap_or_else(|| {
+                    !code.as_deref().is_some_and(|c| SPENT.contains(&c)) && passes(*status)
+                }),
                 *retry_after,
             ),
-            Error::Stream { kind, .. } => {
-                (kind.as_deref().is_none_or(|k| PASSING.contains(&k)), None)
-            }
+            Error::Stream { kind, .. } => (
+                match kind.as_deref() {
+                    None => true,
+                    Some(k) if SPENT.contains(&k) => false,
+                    // A gateway that names a mid-stream failure by its
+                    // status (`"code": 429`) is read by the status rule.
+                    Some(k) => match k.parse::<u16>() {
+                        Ok(status) => passes(status),
+                        Err(_) => PASSING.contains(&k),
+                    },
+                },
+                None,
+            ),
             Error::Http(e) => (!e.is_builder() && !e.is_redirect(), None),
             _ => (false, None),
         };

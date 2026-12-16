@@ -693,6 +693,14 @@ pub(crate) fn response(text: &str) -> Result<ChatResponse> {
         }
     }
 
+    let stopped = resp
+        .stop_reason
+        .filter(|s| !s.is_empty())
+        .map(|s| finish(&s));
+    // A turn cut at a limit hands on no call ([`Finish::at_limit`]).
+    if stopped.as_ref().is_some_and(Finish::at_limit) {
+        tool_calls.clear();
+    }
     Ok(ChatResponse {
         refusal: refusal(resp.stop_details),
         message: Message {
@@ -706,10 +714,7 @@ pub(crate) fn response(text: &str) -> Result<ChatResponse> {
         },
         tool_calls,
         usage: resp.usage.map(usage).unwrap_or_default(),
-        finish: resp
-            .stop_reason
-            .filter(|s| !s.is_empty())
-            .map(|s| finish(&s)),
+        finish: stopped,
         model: resp.model.filter(|m| !m.trim().is_empty()),
     })
 }
@@ -781,6 +786,19 @@ pub(crate) fn usage(u: WireUsage) -> Usage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **Pin: a turn cut at its limit hands on no call**, not streamed: a
+    /// `tool_use` at `max_tokens` is not known to be whole. **Mutated**: the
+    /// `at_limit` clear dropped — red.
+    #[test]
+    fn a_blocking_turn_cut_at_its_limit_hands_on_no_call() {
+        let r = response(
+            r#"{"content":[{"type":"tool_use","id":"toolu_a","name":"delete_rows","input":{}}],"stop_reason":"max_tokens"}"#,
+        )
+        .unwrap();
+        assert_eq!(r.finish, Some(Finish::Length));
+        assert!(r.tool_calls.is_empty() && r.message.tool_calls.is_empty());
+    }
 
     /// **Pin: a refusal says why, and a full window is its own finish.**
     /// `stop_details`' category and explanation ride the response; a

@@ -190,9 +190,16 @@ impl Reader {
                 // include_usage set the usage frame arrives AFTER this one,
                 // and a reader that closed here would drop it.
                 let calls = std::mem::take(&mut self.calls);
+                let finish = Finish::parse(&reason);
+                // A turn cut at a limit hands on no call, its last one
+                // perhaps half-written ([`Finish::at_limit`]).
+                let calls = match finish.at_limit() {
+                    true => Vec::new(),
+                    false => calls.into_values().collect(),
+                };
                 self.pending.push_back(Chunk {
-                    tool_calls: calls.into_values().collect(),
-                    finish: Some(Finish::parse(&reason)),
+                    tool_calls: calls,
+                    finish: Some(finish),
                     usage: usage.take(),
                     ..Chunk::default()
                 });
@@ -352,6 +359,37 @@ mod tests {
             r.frame(d).unwrap();
         }
         r.pending.drain(..).collect()
+    }
+
+    /// **Pin: a turn cut at its limit hands on no call** (llm-wires#19's
+    /// read), streamed: a call half its JSON when `finish_reason: length`
+    /// comes, and one cut before its first fragment, each end with the
+    /// finish kept and no call. **Mutated**: the `at_limit` arm dropped —
+    /// red.
+    #[test]
+    fn a_turn_cut_at_its_limit_hands_on_no_call() {
+        for args in [r#""{\"query\":""#, r#""""#] {
+            let mut r = reader();
+            let out = frames(
+                &mut r,
+                &[
+                    &format!(
+                        r#"{{"choices":[{{"index":0,"delta":{{"tool_calls":[
+                         {{"index":0,"id":"call_a","type":"function","function":{{"name":"delete_rows","arguments":{args}}}}}
+                       ]}},"finish_reason":null}}]}}"#
+                    ),
+                    r#"{"choices":[{"index":0,"delta":{},"finish_reason":"length"}]}"#,
+                ],
+            );
+            let finish = out.iter().find(|c| c.finish.is_some()).expect("a finish");
+            assert_eq!(finish.finish, Some(Finish::Length));
+            assert!(
+                finish.tool_calls.is_empty(),
+                "{args}: {:?}",
+                finish.tool_calls
+            );
+            assert!(r.ended().is_ok());
+        }
     }
 
     /// **Pin: a compatible server's reasoning streams ahead of the answer**

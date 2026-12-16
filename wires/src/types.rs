@@ -348,6 +348,15 @@ impl Finish {
             Finish::Other(s) => s,
         }
     }
+
+    /// **The answer stopped at a limit** — its own ([`Finish::Length`]) or
+    /// the window's ([`Finish::ContextWindow`]) — so the last thing it was
+    /// writing is not known to be whole. A turn that finishes this way hands
+    /// on no tool call: the last one opened may be cut anywhere, and running
+    /// the others alone is not what the model asked for either.
+    pub fn at_limit(&self) -> bool {
+        matches!(self, Finish::Length | Finish::ContextWindow)
+    }
 }
 
 /// What one call cost.

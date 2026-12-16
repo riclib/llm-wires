@@ -147,3 +147,61 @@ async fn what_the_card_got_wrong_is_not_worth_trying_again() {
     .expect_err("nothing listens");
     assert!(dead.retry().worth, "{dead}");
 }
+
+/// **Pin: a 429 no wait helps is not worth trying again.** OpenAI's
+/// `insufficient_quota` arrives as a 429; the account stays out of credit
+/// however long the caller waits. **Mutated**: the code unread — red.
+#[tokio::test]
+async fn a_quota_spent_is_not_worth_a_wait() {
+    let f = fixture(Reply::Status(
+        429,
+        r#"{"error":{"message":"You exceeded your current quota.","type":"insufficient_quota","code":"insufficient_quota"}}"#,
+    ))
+    .await;
+    let e = llm_wires::build(
+        Wire::openai(f.endpoint(), "gpt-5.4"),
+        Some(Secret::from("sk-test")),
+    )
+    .unwrap()
+    .chat(ChatRequest::ask("", "hi"))
+    .await
+    .expect_err("a refusal");
+    assert!(!e.retry().worth, "{e}");
+}
+
+/// **Pin: a mid-stream error named only by a number goes by the status
+/// rule** — `"code": 429` passes, `"code": 400` does not. **Mutated**: the
+/// number read as an unknown type — red at the 429.
+#[tokio::test]
+async fn a_mid_stream_error_named_by_its_status_goes_by_the_status_rule() {
+    for (frame, worth) in [
+        (
+            "data: {\"error\":{\"message\":\"busy\",\"code\":429}}\n\n",
+            true,
+        ),
+        (
+            "data: {\"error\":{\"message\":\"bad\",\"code\":400}}\n\n",
+            false,
+        ),
+    ] {
+        let events: &'static [&'static str] = Box::leak(vec![frame].into_boxed_slice());
+        let f = fixture(Reply::Sse(events)).await;
+        let mut stream = llm_wires::build(
+            Wire::openai(f.endpoint(), "gpt-5.4"),
+            Some(Secret::from("sk-test")),
+        )
+        .unwrap()
+        .chat_stream(ChatRequest::ask("", "hi"))
+        .await
+        .unwrap();
+        let mut got = None;
+        while let Some(c) = stream.next().await {
+            if let Err(e) = c {
+                got = Some(e);
+                break;
+            }
+        }
+        let e = got.expect("an error");
+        assert_eq!(e.retry().worth, worth, "{e}");
+    }
+}

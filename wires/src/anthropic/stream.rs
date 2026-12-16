@@ -344,7 +344,14 @@ impl Reader {
                                 }
                             })
                             .collect();
-                        if !open.is_empty() {
+                        let finish = convert::finish(&reason);
+                        // **A turn cut at a limit hands on no call**
+                        // ([`Finish::at_limit`]): the last block may have
+                        // got its stop and still be half its JSON, or none
+                        // of it. The finish stays, so the caller knows why.
+                        if finish.at_limit() {
+                            self.blocks.clear();
+                        } else if !open.is_empty() {
                             return Err(Error::stream(format!(
                                 "the turn finished with {} tool call(s) never completed ({})",
                                 open.len(),
@@ -375,7 +382,7 @@ impl Reader {
                         self.pending.push_back(Chunk {
                             tool_calls: calls,
                             replay,
-                            finish: Some(convert::finish(&reason)),
+                            finish: Some(finish),
                             refusal: convert::refusal(details),
                             usage: self.reportable(),
                             ..Chunk::default()
@@ -814,6 +821,37 @@ mod tests {
             r.event(d).unwrap();
         }
         r.pending.drain(..).collect()
+    }
+
+    /// **Pin: a turn cut at its limit hands on no call** (llm-wires#19's
+    /// read), streamed: a block that got its stop with half its JSON, one
+    /// cut before its first fragment, and one that never stopped, each at
+    /// `max_tokens` (and at a full window) — the finish kept, no call, no
+    /// error. **Mutated**: the `at_limit` arm dropped — red.
+    #[test]
+    fn a_turn_cut_at_its_limit_hands_on_no_call() {
+        let start = r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_a","name":"delete_rows","input":{}}}"#;
+        let half = r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"where\":"}}"#;
+        let stop = r#"{"type":"content_block_stop","index":0}"#;
+        for (reason, finished) in [
+            ("max_tokens", Finish::Length),
+            ("model_context_window_exceeded", Finish::ContextWindow),
+        ] {
+            let end = format!(r#"{{"type":"message_delta","delta":{{"stop_reason":"{reason}"}}}}"#);
+            for shape in [
+                vec![start, half, stop],
+                vec![start, stop],
+                vec![start, half],
+            ] {
+                let mut r = reader();
+                let mut all: Vec<&str> = shape.clone();
+                all.push(&end);
+                let out = events(&mut r, &all);
+                let finish = out.iter().find(|c| c.finish.is_some()).expect("a finish");
+                assert_eq!(finish.finish, Some(finished.clone()));
+                assert!(finish.tool_calls.is_empty(), "{shape:?}");
+            }
+        }
     }
 
     /// **Pin: a streamed refusal carries why, on its finish.** **Mutated**:

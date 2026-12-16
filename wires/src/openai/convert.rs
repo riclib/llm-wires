@@ -406,10 +406,17 @@ pub(crate) fn response(text: &str) -> Result<ChatResponse> {
         return Err(Error::Decode("a 200 with no choices in it".into()));
     };
 
+    let finish = choice
+        .finish_reason
+        .filter(|s| !s.is_empty())
+        .map(|s| Finish::parse(&s));
+    // A turn cut at a limit hands on no call ([`Finish::at_limit`]).
+    let cut = finish.as_ref().is_some_and(Finish::at_limit);
     let tool_calls: Vec<ToolCall> = choice
         .message
         .tool_calls
         .into_iter()
+        .filter(|_| !cut)
         .map(|tc| ToolCall {
             id: tc.id,
             name: tc.function.name,
@@ -431,10 +438,7 @@ pub(crate) fn response(text: &str) -> Result<ChatResponse> {
         },
         tool_calls,
         usage: resp.usage.map(usage).unwrap_or_default(),
-        finish: choice
-            .finish_reason
-            .filter(|s| !s.is_empty())
-            .map(|s| Finish::parse(&s)),
+        finish,
         model: resp.model.filter(|m| !m.trim().is_empty()),
     })
 }
@@ -490,6 +494,20 @@ pub(crate) fn usage(u: WireUsage) -> Usage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **Pin: a turn cut at its limit hands on no call**, not streamed.
+    /// **Mutated**: the `cut` filter dropped — red.
+    #[test]
+    fn a_blocking_turn_cut_at_its_limit_hands_on_no_call() {
+        let r = response(
+            r#"{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[
+                {"id":"call_a","type":"function","function":{"name":"delete_rows","arguments":"{\"where\":"}}]},
+                "finish_reason":"length"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(r.finish, Some(Finish::Length));
+        assert!(r.tool_calls.is_empty() && r.message.tool_calls.is_empty());
+    }
 
     /// **Pin: a `null` count is none sent.** **Mutated**: the counter's
     /// reader dropped — the parse fails, red.
