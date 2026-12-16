@@ -92,6 +92,11 @@ impl Fixture {
             .clone()
             .expect("the listener saw a request")
     }
+
+    /// Whether any request reached the listener.
+    pub fn asked(&self) -> bool {
+        self.seen.lock().unwrap().is_some()
+    }
 }
 
 /// An endpoint on a port nothing is listening on.

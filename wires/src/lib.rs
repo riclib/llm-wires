@@ -267,7 +267,11 @@ pub type Headers = BTreeMap<String, String>;
 /// through [`build_embed`]; one extracts, through [`build_extract`]. The enum is one so that the card keeps one switch, and
 /// which trait a wire speaks is settled at `build` rather than by a method
 /// that answers [`Error::Cannot`] for ever.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// **`Debug` names a card's headers and never prints their values**: a
+/// value may be a key a card resolved from `secret:`, and `Debug` is what a
+/// log line, a panic or a test's failure reaches for.
+#[derive(Clone, PartialEq, Eq)]
 pub enum Wire {
     /// `POST {endpoint}/chat/completions` with a bearer key, or
     /// `POST {endpoint}/embeddings` when it is built with [`build_embed`].
@@ -349,6 +353,85 @@ pub enum Wire {
         model: String,
         headers: Headers,
     },
+}
+
+impl std::fmt::Debug for Wire {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        /// A card's headers by name, each value shown as `http` shows a
+        /// sensitive one.
+        struct Names<'a>(&'a Headers);
+        impl std::fmt::Debug for Names<'_> {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_map()
+                    .entries(self.0.keys().map(|k| (k, format_args!("Sensitive"))))
+                    .finish()
+            }
+        }
+        match self {
+            Wire::OpenAi {
+                endpoint,
+                model,
+                headers,
+            } => f
+                .debug_struct("OpenAi")
+                .field("endpoint", endpoint)
+                .field("model", model)
+                .field("headers", &Names(headers))
+                .finish(),
+            Wire::Azure {
+                endpoint,
+                deployment,
+                api_version,
+            } => f
+                .debug_struct("Azure")
+                .field("endpoint", endpoint)
+                .field("deployment", deployment)
+                .field("api_version", api_version)
+                .finish(),
+            Wire::Anthropic {
+                endpoint,
+                model,
+                headers,
+            } => f
+                .debug_struct("Anthropic")
+                .field("endpoint", endpoint)
+                .field("model", model)
+                .field("headers", &Names(headers))
+                .finish(),
+            Wire::TypeSafe {
+                endpoint,
+                model,
+                headers,
+            } => f
+                .debug_struct("TypeSafe")
+                .field("endpoint", endpoint)
+                .field("model", model)
+                .field("headers", &Names(headers))
+                .finish(),
+            Wire::OpenRouterDecisions {
+                endpoint,
+                model,
+                headers,
+            } => f
+                .debug_struct("OpenRouterDecisions")
+                .field("endpoint", endpoint)
+                .field("model", model)
+                .field("headers", &Names(headers))
+                .finish(),
+            Wire::WorkersAi {
+                endpoint,
+                account,
+                model,
+                headers,
+            } => f
+                .debug_struct("WorkersAi")
+                .field("endpoint", endpoint)
+                .field("account", account)
+                .field("model", model)
+                .field("headers", &Names(headers))
+                .finish(),
+        }
+    }
 }
 
 impl Wire {

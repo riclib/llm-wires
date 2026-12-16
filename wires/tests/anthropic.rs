@@ -361,6 +361,53 @@ async fn a_streamed_reply_survives_a_provider_that_just_closes_the_body() {
     assert_eq!(chunks[2].usage.unwrap().output, 2);
 }
 
+/// **Pin: a stream cut before it finished is an error, never a whole
+/// answer.** A body that closes mid-text, with no stop reason and no
+/// `message_stop`, hands on the text it had and then says it was cut: the
+/// OpenAI wire's rule. A body whose stop reason came and whose
+/// `message_stop` alone is missing is a finished turn (the test above).
+/// **Mutated**: the end of the body taken as a finish — red at the cut.
+#[tokio::test]
+async fn a_stream_cut_before_it_finished_is_an_error() {
+    const CUT: &[&str] = &[
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":9}}}\n\n",
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"2, 3, 5,\"}}\n\n",
+    ];
+    let f = fixture(Reply::Sse(CUT)).await;
+    let client = llm_wires::build(
+        Wire::anthropic(f.root(), "claude-sonnet-4"),
+        Some(Secret::from("sk-ant-test")),
+    )
+    .unwrap();
+    let mut stream = client
+        .chat_stream(ChatRequest::ask("", "list the primes"))
+        .await
+        .unwrap();
+    let mut got = Vec::new();
+    while let Some(c) = stream.next().await {
+        got.push(c.map_err(|e| e.to_string()));
+    }
+    let text: String = got
+        .iter()
+        .filter_map(|c| c.as_ref().ok())
+        .map(|c| c.delta.as_str())
+        .collect();
+    assert_eq!(text, "2, 3, 5,", "the text it had is still handed on");
+    assert!(
+        got.iter()
+            .filter_map(|c| c.as_ref().ok())
+            .all(|c| c.finish.is_none()),
+        "no finish is made up: {got:?}"
+    );
+    let err = got
+        .last()
+        .expect("a last item")
+        .as_ref()
+        .expect_err("the cut is said, last");
+    assert!(err.contains("ended before the turn finished"), "{err}");
+}
+
 #[tokio::test]
 async fn a_stream_that_fails_mid_turn_says_so_instead_of_ending_clean() {
     // This wire reports an overload as an `error` event on a 200 body. Without

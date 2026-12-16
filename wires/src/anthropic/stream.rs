@@ -29,6 +29,7 @@ pub(crate) fn chunks(resp: reqwest::Response) -> ChunkStream {
         frames: sse::Frames::new(resp),
         done: false,
         stopped: false,
+        finished: false,
         pending: VecDeque::new(),
         blocks: BTreeMap::new(),
         kept: BTreeMap::new(),
@@ -61,7 +62,16 @@ pub(crate) fn chunks(resp: reqwest::Response) -> ChunkStream {
                 }
                 Ok(None) => {
                     r.done = true;
-                    if let Err(e) = r.ended() {
+                    // A body that closed before the turn said it finished,
+                    // with neither a stop reason nor `message_stop`, may be
+                    // cut short anywhere, text included: the OpenAI wire's
+                    // rule. One that did say so and lost only its last
+                    // event is a finished turn.
+                    let ended = match r.finished || r.stopped {
+                        true => r.ended(),
+                        false => r.cut(),
+                    };
+                    if let Err(e) = ended {
                         return Some((Err(e), r));
                     }
                 }
@@ -103,6 +113,8 @@ struct Reader {
     done: bool,
     /// `message_stop` was seen.
     stopped: bool,
+    /// A `message_delta` carried the stop reason: the turn said it finished.
+    finished: bool,
     /// Chunks one event produced, in order.
     pending: VecDeque<Chunk>,
     /// `tool_use` blocks under construction, by content-block index. Text
@@ -276,6 +288,7 @@ impl Reader {
                 let reason = event.delta.and_then(|d| d.stop_reason);
                 match reason.filter(|s| !s.is_empty()) {
                     Some(reason) => {
+                        self.finished = true;
                         // The turn as it came, before its calls are drained.
                         let replay = self.replay();
                         // The only place the blocks are drained, so a caller
@@ -418,14 +431,32 @@ impl Reader {
         }
     }
 
+    /// **A body that closed before the turn said it finished**: no stop
+    /// reason and no `message_stop`. An error, whatever arrived before it —
+    /// text that stops there is not known to be the whole answer.
+    fn cut(&mut self) -> Result<()> {
+        let calls = std::mem::take(&mut self.blocks).len();
+        Err(Error::Stream {
+            message: match calls {
+                0 => "the body ended before the turn finished: no stop reason and no \
+                      message_stop, so the answer may be cut short"
+                    .to_string(),
+                n => format!(
+                    "the body ended before the turn finished, with {n} tool call(s) still \
+                     unfinished: no stop reason and no message_stop"
+                ),
+            },
+        })
+    }
+
     /// What the end of the body means when a tool call was still open.
     ///
     /// The OpenAI wire's rule, for the OpenAI wire's reason: arguments with no
     /// finish behind them are not known to be complete, and the caller this
     /// feeds *runs* them. A body that stops there is a gateway that died,
-    /// which the run engine should retry rather than half-execute. Partial
-    /// text is not treated the same way, because partial text is partial and
-    /// a tool call is not.
+    /// which the run engine should retry rather than half-execute. Reached
+    /// only once the turn said it finished: a body that closes before is
+    /// [`Reader::cut`], text or not.
     fn ended(&mut self) -> Result<()> {
         if self.blocks.is_empty() {
             return Ok(());
@@ -543,6 +574,7 @@ mod tests {
             frames: sse::Frames::over(Box::pin(futures_util::stream::empty())),
             done: false,
             stopped: false,
+            finished: false,
             pending: VecDeque::new(),
             blocks: BTreeMap::new(),
             kept: BTreeMap::new(),

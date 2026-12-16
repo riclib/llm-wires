@@ -121,6 +121,17 @@ pub enum Error {
         retry_after: Option<Duration>,
     },
 
+    /// **The provider answered with a redirect, which this crate does not
+    /// follow**: a key or a card's header must not go on to a host the
+    /// operator never named, and a 307 or 308 would send the prompt again.
+    /// `to` is the host the `Location` named, never its path or query;
+    /// `None` when it named none. Point the endpoint at where it said.
+    #[error(
+        "the provider answered {status}, a redirect to {}; it is not followed, so nothing is sent on",
+        .to.as_deref().unwrap_or("no named host")
+    )]
+    Redirect { status: u16, to: Option<String> },
+
     /// The stream itself failed: an `error` frame mid-turn, or a body that
     /// stopped with a tool call half built. Its own variant and not an
     /// [`Error::Api`] with a made-up status, because there was no status —
