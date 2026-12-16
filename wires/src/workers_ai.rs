@@ -54,6 +54,7 @@ impl WorkersAi {
         model: &str,
         headers: &Headers,
         key: &Secret,
+        opts: &crate::Options,
     ) -> Result<WorkersAi> {
         // The model's `@cf/…/…` is a path of its own on Cloudflare's side
         // and goes in as written: its slashes are segments, not escapes.
@@ -70,7 +71,7 @@ impl WorkersAi {
         }
         map.insert(AUTHORIZATION, http::key_header(WIRE, key, "Bearer ")?);
         Ok(WorkersAi {
-            http: http::client(map)?,
+            http: http::client(map, opts)?,
             url,
             model: model.to_string(),
             endpoint: endpoint.to_string(),
@@ -120,6 +121,7 @@ mod tests {
             "@cf/cloudflare/clairic",
             &Headers::new(),
             &Secret::from("cf-do-not-log-me"),
+            &crate::Options::default(),
         )
         .unwrap();
         let shown = format!("{c:?}");

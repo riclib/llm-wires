@@ -406,10 +406,17 @@ pub(crate) fn response(text: &str) -> Result<ChatResponse> {
         return Err(Error::Decode("a 200 with no choices in it".into()));
     };
 
+    let finish = choice
+        .finish_reason
+        .filter(|s| !s.is_empty())
+        .map(|s| Finish::parse(&s));
+    // A turn cut at a limit hands on no call ([`Finish::at_limit`]).
+    let cut = finish.as_ref().is_some_and(Finish::at_limit);
     let tool_calls: Vec<ToolCall> = choice
         .message
         .tool_calls
         .into_iter()
+        .filter(|_| !cut)
         .map(|tc| ToolCall {
             id: tc.id,
             name: tc.function.name,
@@ -418,6 +425,7 @@ pub(crate) fn response(text: &str) -> Result<ChatResponse> {
         .collect();
 
     Ok(ChatResponse {
+        refusal: None,
         message: Message {
             role: Role::Assistant,
             content: choice.message.content.unwrap_or_default(),
@@ -430,10 +438,7 @@ pub(crate) fn response(text: &str) -> Result<ChatResponse> {
         },
         tool_calls,
         usage: resp.usage.map(usage).unwrap_or_default(),
-        finish: choice
-            .finish_reason
-            .filter(|s| !s.is_empty())
-            .map(|s| Finish::parse(&s)),
+        finish,
         model: resp.model.filter(|m| !m.trim().is_empty()),
     })
 }
@@ -442,9 +447,9 @@ pub(crate) fn response(text: &str) -> Result<ChatResponse> {
 
 #[derive(Debug, Default, Deserialize)]
 pub(crate) struct WireUsage {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::count")]
     prompt_tokens: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::count")]
     completion_tokens: u32,
     #[serde(default)]
     prompt_tokens_details: Option<PromptDetails>,
@@ -454,17 +459,17 @@ pub(crate) struct WireUsage {
 
 #[derive(Debug, Default, Deserialize)]
 struct PromptDetails {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::count")]
     cached_tokens: u32,
     /// OpenRouter's count of tokens written to a Claude's cache (solid #4377);
     /// absent from OpenAI's own answer, which bills no write.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::count")]
     cache_write_tokens: u32,
 }
 
 #[derive(Debug, Default, Deserialize)]
 struct CompletionDetails {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::count")]
     reasoning_tokens: u32,
 }
 
@@ -489,6 +494,34 @@ pub(crate) fn usage(u: WireUsage) -> Usage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **Pin: a turn cut at its limit hands on no call**, not streamed.
+    /// **Mutated**: the `cut` filter dropped — red.
+    #[test]
+    fn a_blocking_turn_cut_at_its_limit_hands_on_no_call() {
+        let r = response(
+            r#"{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[
+                {"id":"call_a","type":"function","function":{"name":"delete_rows","arguments":"{\"where\":"}}]},
+                "finish_reason":"length"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(r.finish, Some(Finish::Length));
+        assert!(r.tool_calls.is_empty() && r.message.tool_calls.is_empty());
+    }
+
+    /// **Pin: a `null` count is none sent.** **Mutated**: the counter's
+    /// reader dropped — the parse fails, red.
+    #[test]
+    fn a_null_count_is_none_sent() {
+        let u: WireUsage = serde_json::from_str(
+            r#"{"prompt_tokens": 12, "completion_tokens": null,
+                "prompt_tokens_details": {"cached_tokens": null},
+                "completion_tokens_details": {"reasoning_tokens": null}}"#,
+        )
+        .unwrap();
+        let u = usage(u);
+        assert_eq!((u.input, u.output, u.cached, u.reasoning), (12, 0, 0, 0));
+    }
     use crate::{Message, Tool};
 
     fn json(req: Request) -> serde_json::Value {

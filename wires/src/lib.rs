@@ -161,11 +161,12 @@ use wire_secret::Secret;
 /// can tell an author the same before a request is made.
 pub use anthropic::model as anthropic_model;
 pub use embedding::{EmbedRequest, EmbedResponse};
-pub use error::{Error, Result};
+pub use error::{Error, Result, Retry};
 pub use extraction::{
     Distribution, DurationUnit, Extracted, Extraction, Fact, Field, FieldType, Interval, Item,
     ListItem, Point, Scale, Span, Step,
 };
+pub use http::Options;
 pub use image::Image;
 pub use judgement::{Answer, Judgement, Question, Verdict};
 pub use models::{ModelInfo, models};
@@ -173,7 +174,7 @@ pub use openai::model as openai_model;
 pub use tls::agreed as tls_agreed;
 pub use tls::groups as tls_groups;
 pub use types::{
-    ChatRequest, ChatResponse, Chunk, Finish, Info, Message, Replay, Role, Thinking, Tool,
+    ChatRequest, ChatResponse, Chunk, Finish, Info, Message, Refusal, Replay, Role, Thinking, Tool,
     ToolCall, ToolCallDelta, Usage,
 };
 
@@ -517,6 +518,11 @@ pub const AZURE_DEFAULT_API_VERSION: &str = "2024-08-01-preview";
 /// sentence `domains::llm` says about a card and not one this crate has to
 /// have an arm for.
 pub fn build(wire: Wire, key: Option<Secret>) -> Result<Box<dyn Provider>> {
+    build_with(wire, key, &Options::default())
+}
+
+/// [`build`], with how long the client waits ([`Options`]).
+pub fn build_with(wire: Wire, key: Option<Secret>, opts: &Options) -> Result<Box<dyn Provider>> {
     let name = wire.name();
     let key = key.ok_or(Error::NoKey(name))?;
     match wire {
@@ -528,7 +534,7 @@ pub fn build(wire: Wire, key: Option<Secret>) -> Result<Box<dyn Provider>> {
             require(name, "endpoint", &endpoint)?;
             require(name, "model", &model)?;
             Ok(Box::new(openai::OpenAi::chat_completions(
-                &endpoint, &model, &headers, &key,
+                &endpoint, &model, &headers, &key, opts,
             )?))
         }
         Wire::Azure {
@@ -548,6 +554,7 @@ pub fn build(wire: Wire, key: Option<Secret>) -> Result<Box<dyn Provider>> {
                 &deployment,
                 version,
                 &key,
+                opts,
             )?))
         }
         Wire::Anthropic {
@@ -558,7 +565,7 @@ pub fn build(wire: Wire, key: Option<Secret>) -> Result<Box<dyn Provider>> {
             require(name, "endpoint", &endpoint)?;
             require(name, "model", &model)?;
             Ok(Box::new(anthropic::Anthropic::messages(
-                &endpoint, &model, &headers, &key,
+                &endpoint, &model, &headers, &key, opts,
             )?))
         }
         Wire::TypeSafe { .. } | Wire::OpenRouterDecisions { .. } | Wire::WorkersAi { .. } => {
@@ -576,6 +583,11 @@ pub fn build(wire: Wire, key: Option<Secret>) -> Result<Box<dyn Provider>> {
 ///
 /// The key rule is [`build`]'s: `None` is refused, every wire authenticates.
 pub fn build_judge(wire: Wire, key: Option<Secret>) -> Result<Box<dyn Judge>> {
+    build_judge_with(wire, key, &Options::default())
+}
+
+/// [`build_judge`], with how long the client waits ([`Options`]).
+pub fn build_judge_with(wire: Wire, key: Option<Secret>, opts: &Options) -> Result<Box<dyn Judge>> {
     let name = wire.name();
     let key = key.ok_or(Error::NoKey(name))?;
     match wire {
@@ -587,7 +599,7 @@ pub fn build_judge(wire: Wire, key: Option<Secret>) -> Result<Box<dyn Judge>> {
             require(name, "endpoint", &endpoint)?;
             require(name, "model", &model)?;
             Ok(Box::new(typesafe::TypeSafe::system_one(
-                &endpoint, &model, &headers, &key,
+                &endpoint, &model, &headers, &key, opts,
             )?))
         }
         // The same body at OpenRouter, so the same client at another path.
@@ -599,7 +611,7 @@ pub fn build_judge(wire: Wire, key: Option<Secret>) -> Result<Box<dyn Judge>> {
             require(name, "endpoint", &endpoint)?;
             require(name, "model", &model)?;
             Ok(Box::new(typesafe::TypeSafe::openrouter(
-                &endpoint, &model, &headers, &key,
+                &endpoint, &model, &headers, &key, opts,
             )?))
         }
         // OpenAI's Decisions API: the OpenAI wire's third body, beside chat
@@ -612,7 +624,7 @@ pub fn build_judge(wire: Wire, key: Option<Secret>) -> Result<Box<dyn Judge>> {
             require(name, "endpoint", &endpoint)?;
             require(name, "model", &model)?;
             Ok(Box::new(openai::Decisions::openai(
-                &endpoint, &model, &headers, &key,
+                &endpoint, &model, &headers, &key, opts,
             )?))
         }
         Wire::Azure { .. } | Wire::Anthropic { .. } | Wire::WorkersAi { .. } => {
@@ -629,6 +641,11 @@ pub fn build_judge(wire: Wire, key: Option<Secret>) -> Result<Box<dyn Judge>> {
 ///
 /// The key rule is [`build`]'s: `None` is refused, every wire authenticates.
 pub fn build_embed(wire: Wire, key: Option<Secret>) -> Result<Box<dyn Embed>> {
+    build_embed_with(wire, key, &Options::default())
+}
+
+/// [`build_embed`], with how long the client waits ([`Options`]).
+pub fn build_embed_with(wire: Wire, key: Option<Secret>, opts: &Options) -> Result<Box<dyn Embed>> {
     let name = wire.name();
     let key = key.ok_or(Error::NoKey(name))?;
     match wire {
@@ -640,7 +657,7 @@ pub fn build_embed(wire: Wire, key: Option<Secret>) -> Result<Box<dyn Embed>> {
             require(name, "endpoint", &endpoint)?;
             require(name, "model", &model)?;
             Ok(Box::new(openai::Embeddings::openai(
-                &endpoint, &model, &headers, &key,
+                &endpoint, &model, &headers, &key, opts,
             )?))
         }
         Wire::Azure {
@@ -660,6 +677,7 @@ pub fn build_embed(wire: Wire, key: Option<Secret>) -> Result<Box<dyn Embed>> {
                 &deployment,
                 version,
                 &key,
+                opts,
             )?))
         }
         Wire::Anthropic { .. }
@@ -677,6 +695,15 @@ pub fn build_embed(wire: Wire, key: Option<Secret>) -> Result<Box<dyn Embed>> {
 ///
 /// The key rule is [`build`]'s: `None` is refused, every wire authenticates.
 pub fn build_extract(wire: Wire, key: Option<Secret>) -> Result<Box<dyn Extract>> {
+    build_extract_with(wire, key, &Options::default())
+}
+
+/// [`build_extract`], with how long the client waits ([`Options`]).
+pub fn build_extract_with(
+    wire: Wire,
+    key: Option<Secret>,
+    opts: &Options,
+) -> Result<Box<dyn Extract>> {
     let name = wire.name();
     let key = key.ok_or(Error::NoKey(name))?;
     match wire {
@@ -690,7 +717,7 @@ pub fn build_extract(wire: Wire, key: Option<Secret>) -> Result<Box<dyn Extract>
             require(name, "account", &account)?;
             require(name, "model", &model)?;
             Ok(Box::new(workers_ai::WorkersAi::run(
-                &endpoint, &account, &model, &headers, &key,
+                &endpoint, &account, &model, &headers, &key, opts,
             )?))
         }
         Wire::OpenAi { .. }

@@ -434,7 +434,7 @@ async fn a_stream_that_fails_mid_turn_says_so_instead_of_ending_clean() {
     }
     match last.expect("the stream ends with the failure") {
         // Not an `Api { status: 200 }`: there was no status.
-        Err(Error::Stream { message }) => assert_eq!(message, "Overloaded"),
+        Err(Error::Stream { message, .. }) => assert_eq!(message, "Overloaded"),
         other => panic!("{other:?}"),
     }
 }

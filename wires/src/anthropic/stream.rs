@@ -25,6 +25,10 @@ use crate::{Chunk, ChunkStream, Error, Result, ToolCall, ToolCallDelta, Usage, s
 
 /// The body, framed and mapped.
 pub(crate) fn chunks(resp: reqwest::Response) -> ChunkStream {
+    // The exchange's id, read off the head before the body is: every error
+    // the stream ends in carries it, so a failure row can be quoted to the
+    // provider's support.
+    let id = crate::http::request_id(resp.headers());
     let reader = Reader {
         frames: sse::Frames::new(resp),
         done: false,
@@ -36,52 +40,55 @@ pub(crate) fn chunks(resp: reqwest::Response) -> ChunkStream {
         reasoned: false,
         usage: Usage::default(),
     };
-    Box::pin(futures_util::stream::unfold(reader, |mut r| async move {
-        loop {
-            if let Some(chunk) = r.pending.pop_front() {
-                return Some((Ok(chunk), r));
-            }
-            if r.done {
-                return None;
-            }
-            // `message_stop` is the end of the turn: nothing follows it, so
-            // the body is not read again even if the connection stays open.
-            if r.stopped {
-                r.done = true;
-                if let Err(e) = r.ended() {
-                    return Some((Err(e), r));
+    Box::pin(futures_util::StreamExt::map(
+        futures_util::stream::unfold(reader, |mut r| async move {
+            loop {
+                if let Some(chunk) = r.pending.pop_front() {
+                    return Some((Ok(chunk), r));
                 }
-                continue;
-            }
-            match r.frames.next_data().await {
-                Ok(Some(data)) => {
-                    if let Err(e) = r.event(&data) {
+                if r.done {
+                    return None;
+                }
+                // `message_stop` is the end of the turn: nothing follows it, so
+                // the body is not read again even if the connection stays open.
+                if r.stopped {
+                    r.done = true;
+                    if let Err(e) = r.ended() {
+                        return Some((Err(e), r));
+                    }
+                    continue;
+                }
+                match r.frames.next_data().await {
+                    Ok(Some(data)) => {
+                        if let Err(e) = r.event(&data) {
+                            r.done = true;
+                            return Some((Err(e), r));
+                        }
+                    }
+                    Ok(None) => {
+                        r.done = true;
+                        // A body that closed before the turn said it finished,
+                        // with neither a stop reason nor `message_stop`, may be
+                        // cut short anywhere, text included: the OpenAI wire's
+                        // rule. One that did say so and lost only its last
+                        // event is a finished turn.
+                        let ended = match r.finished || r.stopped {
+                            true => r.ended(),
+                            false => r.cut(),
+                        };
+                        if let Err(e) = ended {
+                            return Some((Err(e), r));
+                        }
+                    }
+                    Err(e) => {
                         r.done = true;
                         return Some((Err(e), r));
                     }
                 }
-                Ok(None) => {
-                    r.done = true;
-                    // A body that closed before the turn said it finished,
-                    // with neither a stop reason nor `message_stop`, may be
-                    // cut short anywhere, text included: the OpenAI wire's
-                    // rule. One that did say so and lost only its last
-                    // event is a finished turn.
-                    let ended = match r.finished || r.stopped {
-                        true => r.ended(),
-                        false => r.cut(),
-                    };
-                    if let Err(e) = ended {
-                        return Some((Err(e), r));
-                    }
-                }
-                Err(e) => {
-                    r.done = true;
-                    return Some((Err(e), r));
-                }
             }
-        }
-    }))
+        }),
+        move |r| r.map_err(|e| e.in_request(&id)),
+    ))
 }
 
 /// A content block other than a tool call, assembling (solid #3979). Kept
@@ -106,6 +113,13 @@ struct ToolBlock {
     /// The `input_json_delta` fragments, joined. Empty when the tool takes no
     /// arguments — this wire sends no fragments at all for those.
     arguments: String,
+    /// `arguments` is a whole `input` the block opened with, as a gateway
+    /// may send it, and the first fragment replaces it.
+    whole: bool,
+    /// Its `content_block_stop` came: the call is complete, and no
+    /// fragments is a call with no arguments. A call without one at the
+    /// finish was cut, and is never run.
+    stopped: bool,
 }
 
 struct Reader {
@@ -148,13 +162,18 @@ impl Reader {
             // arm the turn ends in a clean EOF with no answer and nothing to
             // explain it.
             "error" => {
-                return Err(Error::Stream {
-                    message: event
-                        .error
-                        .map(|e| e.message)
-                        .filter(|m| !m.is_empty())
-                        .unwrap_or_else(|| "the provider sent an error event".into()),
-                });
+                let (message, kind) = match event.error {
+                    Some(e) => (e.message, e.kind.filter(|k| !k.is_empty())),
+                    None => (String::new(), None),
+                };
+                let message = match message.is_empty() {
+                    true => "the provider sent an error event".to_string(),
+                    false => message,
+                };
+                // Its type (`overloaded_error`, `invalid_request_error`) is
+                // what says whether trying again is worth it
+                // ([`Error::retry`]).
+                return Err(Error::stream(message).of_kind(kind));
             }
 
             // The input side of the bill, before any output exists. Emitted
@@ -210,13 +229,23 @@ impl Reader {
                     // by a finish, so its length is how many calls this turn
                     // has opened so far.
                     let ordinal = self.blocks.len() as u32;
+                    // The input whole on the start, which some gateways
+                    // send instead of fragments. The native wire opens with
+                    // `{}` and streams the rest, which is no input yet.
+                    let whole = block
+                        .input
+                        .as_ref()
+                        .filter(|i| i.as_object().is_some_and(|o| !o.is_empty()))
+                        .map(|i| i.to_string());
                     self.blocks.insert(
                         event.index,
                         ToolBlock {
                             ordinal,
                             id: block.id,
                             name: block.name,
-                            arguments: String::new(),
+                            whole: whole.is_some(),
+                            arguments: whole.unwrap_or_default(),
+                            stopped: false,
                         },
                     );
                 }
@@ -244,6 +273,9 @@ impl Reader {
                         let Some(block) = self.blocks.get_mut(&event.index) else {
                             return Ok(());
                         };
+                        if std::mem::take(&mut block.whole) {
+                            block.arguments.clear();
+                        }
                         block.arguments.push_str(&delta.partial_json);
                         self.pending.push_back(Chunk {
                             tool_call_delta: Some(ToolCallDelta {
@@ -278,17 +310,54 @@ impl Reader {
             // The block is complete. Nothing is emitted here — the assembled
             // call goes out with the finish, so one wire's callers are the
             // other's.
-            "content_block_stop" => {}
+            "content_block_stop" => {
+                if let Some(block) = self.blocks.get_mut(&event.index) {
+                    block.stopped = true;
+                }
+            }
 
             // The stop reason and the output side of the bill.
             "message_delta" => {
                 if let Some(u) = event.usage {
                     self.merge(u);
                 }
-                let reason = event.delta.and_then(|d| d.stop_reason);
+                let (reason, details) = match event.delta {
+                    Some(d) => (d.stop_reason, d.stop_details),
+                    None => (None, None),
+                };
                 match reason.filter(|s| !s.is_empty()) {
                     Some(reason) => {
                         self.finished = true;
+                        // **A call whose block never stopped was cut**: its
+                        // arguments are not known to be whole, and no
+                        // fragments is not `{}` until the block says it is
+                        // done. Never handed on to be run.
+                        let open: Vec<&str> = self
+                            .blocks
+                            .values()
+                            .filter(|b| !b.stopped)
+                            .map(|b| {
+                                if b.name.is_empty() {
+                                    "?"
+                                } else {
+                                    b.name.as_str()
+                                }
+                            })
+                            .collect();
+                        let finish = convert::finish(&reason);
+                        // **A turn cut at a limit hands on no call**
+                        // ([`Finish::at_limit`]): the last block may have
+                        // got its stop and still be half its JSON, or none
+                        // of it. The finish stays, so the caller knows why.
+                        if finish.at_limit() {
+                            self.blocks.clear();
+                        } else if !open.is_empty() {
+                            return Err(Error::stream(format!(
+                                "the turn finished with {} tool call(s) never completed ({})",
+                                open.len(),
+                                open.join(", ")
+                            )));
+                        }
                         // The turn as it came, before its calls are drained.
                         let replay = self.replay();
                         // The only place the blocks are drained, so a caller
@@ -298,7 +367,8 @@ impl Reader {
                             .map(|b| ToolCall {
                                 id: b.id,
                                 name: b.name,
-                                // No fragments at all is a tool that takes no
+                                // No fragments at all, on a block that
+                                // stopped, is a tool that takes no
                                 // arguments, and `{}` is what it was called
                                 // with — not an empty string, which is not
                                 // JSON.
@@ -312,7 +382,8 @@ impl Reader {
                         self.pending.push_back(Chunk {
                             tool_calls: calls,
                             replay,
-                            finish: Some(convert::finish(&reason)),
+                            finish: Some(finish),
+                            refusal: convert::refusal(details),
                             usage: self.reportable(),
                             ..Chunk::default()
                         });
@@ -408,6 +479,7 @@ impl Reader {
             (&mut self.usage.output, next.output),
             (&mut self.usage.cached, next.cached),
             (&mut self.usage.cache_creation, next.cache_creation),
+            (&mut self.usage.reasoning, next.reasoning),
         ] {
             if value != 0 {
                 *field = value;
@@ -436,17 +508,15 @@ impl Reader {
     /// text that stops there is not known to be the whole answer.
     fn cut(&mut self) -> Result<()> {
         let calls = std::mem::take(&mut self.blocks).len();
-        Err(Error::Stream {
-            message: match calls {
-                0 => "the body ended before the turn finished: no stop reason and no \
+        Err(Error::stream(match calls {
+            0 => "the body ended before the turn finished: no stop reason and no \
                       message_stop, so the answer may be cut short"
-                    .to_string(),
-                n => format!(
-                    "the body ended before the turn finished, with {n} tool call(s) still \
+                .to_string(),
+            n => format!(
+                "the body ended before the turn finished, with {n} tool call(s) still \
                      unfinished: no stop reason and no message_stop"
-                ),
-            },
-        })
+            ),
+        }))
     }
 
     /// What the end of the body means when a tool call was still open.
@@ -471,13 +541,11 @@ impl Reader {
                 }
             })
             .collect();
-        Err(Error::Stream {
-            message: format!(
-                "the body ended mid tool call, with {} still unfinished ({})",
-                names.len(),
-                names.join(", ")
-            ),
-        })
+        Err(Error::stream(format!(
+            "the body ended mid tool call, with {} still unfinished ({})",
+            names.len(),
+            names.join(", ")
+        )))
     }
 }
 
@@ -539,6 +607,10 @@ struct WireBlock {
     /// A `redacted_thinking` block's encrypted body.
     #[serde(default)]
     data: String,
+    /// A `tool_use` block's input as the start carries it: `{}` on the
+    /// native wire, whole on a gateway that sends no fragments.
+    #[serde(default)]
+    input: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -556,12 +628,16 @@ struct WireDelta {
     signature: String,
     #[serde(default)]
     stop_reason: Option<String>,
+    #[serde(default)]
+    stop_details: Option<convert::WireStopDetails>,
 }
 
 #[derive(Debug, Deserialize)]
 struct WireError {
     #[serde(default)]
     message: String,
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
 }
 
 #[cfg(test)]
@@ -747,6 +823,54 @@ mod tests {
         r.pending.drain(..).collect()
     }
 
+    /// **Pin: a turn cut at its limit hands on no call** (llm-wires#19's
+    /// read), streamed: a block that got its stop with half its JSON, one
+    /// cut before its first fragment, and one that never stopped, each at
+    /// `max_tokens` (and at a full window) — the finish kept, no call, no
+    /// error. **Mutated**: the `at_limit` arm dropped — red.
+    #[test]
+    fn a_turn_cut_at_its_limit_hands_on_no_call() {
+        let start = r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_a","name":"delete_rows","input":{}}}"#;
+        let half = r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"where\":"}}"#;
+        let stop = r#"{"type":"content_block_stop","index":0}"#;
+        for (reason, finished) in [
+            ("max_tokens", Finish::Length),
+            ("model_context_window_exceeded", Finish::ContextWindow),
+        ] {
+            let end = format!(r#"{{"type":"message_delta","delta":{{"stop_reason":"{reason}"}}}}"#);
+            for shape in [
+                vec![start, half, stop],
+                vec![start, stop],
+                vec![start, half],
+            ] {
+                let mut r = reader();
+                let mut all: Vec<&str> = shape.clone();
+                all.push(&end);
+                let out = events(&mut r, &all);
+                let finish = out.iter().find(|c| c.finish.is_some()).expect("a finish");
+                assert_eq!(finish.finish, Some(finished.clone()));
+                assert!(finish.tool_calls.is_empty(), "{shape:?}");
+            }
+        }
+    }
+
+    /// **Pin: a streamed refusal carries why, on its finish.** **Mutated**:
+    /// the delta's details unread — red.
+    #[test]
+    fn a_streamed_refusal_carries_why_on_its_finish() {
+        let mut r = reader();
+        let out = events(
+            &mut r,
+            &[r#"{"type":"message_delta","delta":{"stop_reason":"refusal",
+                 "stop_details":{"type":"refusal","category":"bio","explanation":null}}}"#],
+        );
+        let finish = out.iter().find(|c| c.finish.is_some()).expect("a finish");
+        assert_eq!(finish.finish, Some(Finish::ContentFilter));
+        let why = finish.refusal.as_ref().expect("why");
+        assert_eq!(why.category.as_deref(), Some("bio"));
+        assert_eq!(why.explanation, None);
+    }
+
     #[test]
     fn a_text_turn_streams_its_deltas_and_ends_with_the_whole_bill() {
         let mut r = reader();
@@ -877,7 +1001,7 @@ mod tests {
         match r
             .event(r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#)
         {
-            Err(Error::Stream { message }) => assert_eq!(message, "Overloaded"),
+            Err(Error::Stream { message, .. }) => assert_eq!(message, "Overloaded"),
             other => panic!("{other:?}"),
         }
     }
@@ -895,7 +1019,7 @@ mod tests {
             ],
         );
         match r.ended() {
-            Err(Error::Stream { message }) => {
+            Err(Error::Stream { message, .. }) => {
                 assert!(message.contains("ended mid tool call"), "{message}");
                 assert!(message.contains("search"), "{message}");
             }
@@ -910,10 +1034,87 @@ mod tests {
             &[
                 r#"{"type":"content_block_start","index":0,
                    "content_block":{"type":"tool_use","id":"toolu_a","name":"search"}}"#,
+                r#"{"type":"content_block_stop","index":0}"#,
                 r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"}}"#,
             ],
         );
         assert!(r.ended().is_ok());
+    }
+
+    /// **Pin: a call whose block never stopped is not run with `{}`.** A
+    /// tool that takes no arguments sends no fragments, and `{}` is what it
+    /// was called with only once its `content_block_stop` says the block is
+    /// whole; a finish that comes before it is a call cut short, and an
+    /// error, never a call. **Mutated**: the `stopped` check dropped — the
+    /// call goes out with `{}`, red.
+    #[test]
+    fn a_call_cut_before_its_arguments_is_never_run_with_none() {
+        let mut r = reader();
+        r.event(r#"{"type":"content_block_start","index":0,
+               "content_block":{"type":"tool_use","id":"toolu_a","name":"delete_rows","input":{}}}"#)
+        .unwrap();
+        match r.event(r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"}}"#) {
+            Err(Error::Stream { message, .. }) => {
+                assert!(message.contains("never completed"), "{message}");
+                assert!(message.contains("delete_rows"), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(r.pending.iter().all(|c| c.tool_calls.is_empty()));
+
+        // Stopped with no fragments: a call with no arguments, `{}`.
+        let mut r = reader();
+        let out = events(
+            &mut r,
+            &[
+                r#"{"type":"content_block_start","index":0,
+                   "content_block":{"type":"tool_use","id":"toolu_a","name":"now","input":{}}}"#,
+                r#"{"type":"content_block_stop","index":0}"#,
+                r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"}}"#,
+            ],
+        );
+        let calls = &out.iter().find(|c| c.finish.is_some()).unwrap().tool_calls;
+        assert_eq!(calls[0].arguments, "{}");
+    }
+
+    /// **Pin: an input sent whole on the start is the call's arguments**,
+    /// as a gateway that sends no fragments does; and the native wire's
+    /// `{}` opening, followed by fragments, is not doubled. **Mutated**:
+    /// the start's input unread — red at the first.
+    #[test]
+    fn an_input_sent_whole_on_the_start_is_kept() {
+        let mut r = reader();
+        let out = events(
+            &mut r,
+            &[
+                r#"{"type":"content_block_start","index":0,
+                   "content_block":{"type":"tool_use","id":"toolu_a","name":"search","input":{"query":"acme"}}}"#,
+                r#"{"type":"content_block_stop","index":0}"#,
+                r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"}}"#,
+            ],
+        );
+        let calls = &out.iter().find(|c| c.finish.is_some()).unwrap().tool_calls;
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&calls[0].arguments).unwrap(),
+            serde_json::json!({"query": "acme"})
+        );
+
+        let mut r = reader();
+        let out = events(
+            &mut r,
+            &[
+                r#"{"type":"content_block_start","index":0,
+                   "content_block":{"type":"tool_use","id":"toolu_a","name":"search","input":{"query":"x"}}}"#,
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"query\":\"acme\"}"}}"#,
+                r#"{"type":"content_block_stop","index":0}"#,
+                r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"}}"#,
+            ],
+        );
+        let calls = &out.iter().find(|c| c.finish.is_some()).unwrap().tool_calls;
+        assert_eq!(
+            calls[0].arguments, r#"{"query":"acme"}"#,
+            "the fragments replace the start's"
+        );
     }
 
     #[test]

@@ -326,6 +326,7 @@ pub(crate) fn response(text: &str, status: u16, req: &Extraction) -> Result<Extr
             code: http::api_code(text),
             request_id: None,
             retry_after: None,
+            should_retry: None,
         });
     }
     let Some(result) = body.get("result").and_then(Value::as_object) else {

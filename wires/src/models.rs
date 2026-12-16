@@ -67,7 +67,7 @@ pub async fn models(wire: &Wire, key: Option<Secret>) -> Result<Vec<ModelInfo>> 
             require(name, endpoint)?;
             let mut map = http::extra(name, headers)?;
             map.insert(AUTHORIZATION, http::key_header(name, &key, "Bearer ")?);
-            let client = http::client(map)?;
+            let client = http::client(map, &crate::Options::default())?;
             let url = http::join(endpoint, "models", None)?;
             let body: OpenAiList = http::get_json(&client, &url).await?.json().await?;
             Ok(body.data.into_iter().map(OpenAiModel::into_info).collect())
@@ -84,7 +84,7 @@ pub async fn models(wire: &Wire, key: Option<Secret>) -> Result<Vec<ModelInfo>> 
                 );
             }
             map.insert(crate::anthropic::API_KEY, http::key_header(name, &key, "")?);
-            let client = http::client(map)?;
+            let client = http::client(map, &crate::Options::default())?;
             let mut out = Vec::new();
             let mut after: Option<String> = None;
             for _ in 0..ANTHROPIC_PAGES {

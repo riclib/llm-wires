@@ -607,7 +607,30 @@ struct Response {
     #[serde(default)]
     stop_reason: Option<String>,
     #[serde(default)]
+    stop_details: Option<WireStopDetails>,
+    #[serde(default)]
     usage: Option<WireUsage>,
+}
+
+/// `stop_details`, on the message or a `message_delta`'s delta: today only
+/// a `refusal`'s category and explanation.
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct WireStopDetails {
+    #[serde(rename = "type", default)]
+    kind: String,
+    #[serde(default)]
+    category: Option<String>,
+    #[serde(default)]
+    explanation: Option<String>,
+}
+
+/// A refusal's details, when the stop said it was one.
+pub(crate) fn refusal(details: Option<WireStopDetails>) -> Option<crate::Refusal> {
+    let d = details.filter(|d| d.kind == "refusal")?;
+    Some(crate::Refusal {
+        category: d.category.filter(|c| !c.is_empty()),
+        explanation: d.explanation.filter(|e| !e.is_empty()),
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -670,7 +693,16 @@ pub(crate) fn response(text: &str) -> Result<ChatResponse> {
         }
     }
 
+    let stopped = resp
+        .stop_reason
+        .filter(|s| !s.is_empty())
+        .map(|s| finish(&s));
+    // A turn cut at a limit hands on no call ([`Finish::at_limit`]).
+    if stopped.as_ref().is_some_and(Finish::at_limit) {
+        tool_calls.clear();
+    }
     Ok(ChatResponse {
+        refusal: refusal(resp.stop_details),
         message: Message {
             role: Role::Assistant,
             content,
@@ -682,10 +714,7 @@ pub(crate) fn response(text: &str) -> Result<ChatResponse> {
         },
         tool_calls,
         usage: resp.usage.map(usage).unwrap_or_default(),
-        finish: resp
-            .stop_reason
-            .filter(|s| !s.is_empty())
-            .map(|s| finish(&s)),
+        finish: stopped,
         model: resp.model.filter(|m| !m.trim().is_empty()),
     })
 }
@@ -704,6 +733,7 @@ pub(crate) fn finish(reason: &str) -> Finish {
         // The classifiers declined. It is not the model's own `end_turn`, and
         // a caller that re-prompts on `Length` must not re-prompt on this.
         "refusal" => Finish::ContentFilter,
+        "model_context_window_exceeded" => Finish::ContextWindow,
         other => Finish::parse(other),
     }
 }
@@ -712,17 +742,26 @@ pub(crate) fn finish(reason: &str) -> Finish {
 
 #[derive(Debug, Default, Clone, Copy, Deserialize)]
 pub(crate) struct WireUsage {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::count")]
     pub(crate) input_tokens: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::count")]
     pub(crate) output_tokens: u32,
     /// A cache HIT, billed at a discount.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::count")]
     pub(crate) cache_read_input_tokens: u32,
     /// A cache WRITE — the first call's price for a cached prefix, billed
     /// above the input rate. This is the wire that has one.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::count")]
     pub(crate) cache_creation_input_tokens: u32,
+    /// The thinking inside `output_tokens`, counted apart.
+    #[serde(default)]
+    pub(crate) output_tokens_details: Option<OutputDetails>,
+}
+
+#[derive(Debug, Default, Clone, Copy, Deserialize)]
+pub(crate) struct OutputDetails {
+    #[serde(default, deserialize_with = "crate::types::count")]
+    pub(crate) thinking_tokens: u32,
 }
 
 /// The one seat for this wire's counters, shared by the blocking and the
@@ -731,22 +770,82 @@ pub(crate) struct WireUsage {
 /// The asymmetry to know, because it is not a bug: here `input` **excludes**
 /// the cached tokens and `cached` is added on top, where the OpenAI wire's
 /// `input` includes them. Each call is billed as reported either way.
-/// `reasoning` stays 0: this wire bundles thinking tokens into
-/// `output_tokens` and does not separate them, and a character-count estimate
-/// would be a number nobody measured.
+/// `reasoning` is `output_tokens_details.thinking_tokens`, the thinking the
+/// model generated, which `output` already includes; 0 when the answer did
+/// not count it apart.
 pub(crate) fn usage(u: WireUsage) -> Usage {
     Usage {
         input: u.input_tokens,
         output: u.output_tokens,
         cached: u.cache_read_input_tokens,
         cache_creation: u.cache_creation_input_tokens,
-        reasoning: 0,
+        reasoning: u.output_tokens_details.map_or(0, |d| d.thinking_tokens),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **Pin: a turn cut at its limit hands on no call**, not streamed: a
+    /// `tool_use` at `max_tokens` is not known to be whole. **Mutated**: the
+    /// `at_limit` clear dropped — red.
+    #[test]
+    fn a_blocking_turn_cut_at_its_limit_hands_on_no_call() {
+        let r = response(
+            r#"{"content":[{"type":"tool_use","id":"toolu_a","name":"delete_rows","input":{}}],"stop_reason":"max_tokens"}"#,
+        )
+        .unwrap();
+        assert_eq!(r.finish, Some(Finish::Length));
+        assert!(r.tool_calls.is_empty() && r.message.tool_calls.is_empty());
+    }
+
+    /// **Pin: a refusal says why, and a full window is its own finish.**
+    /// `stop_details`' category and explanation ride the response; a
+    /// `model_context_window_exceeded` stop is [`Finish::ContextWindow`],
+    /// never [`Finish::Length`] or an unknown. **Mutated**: the details
+    /// unread — red at the category.
+    #[test]
+    fn a_refusal_says_why_and_a_full_window_is_its_own_finish() {
+        let r = response(
+            r#"{"content":[],"stop_reason":"refusal",
+                "stop_details":{"type":"refusal","category":"cyber","explanation":"Declined."}}"#,
+        )
+        .unwrap();
+        assert_eq!(r.finish, Some(Finish::ContentFilter));
+        let why = r.refusal.expect("the refusal's details");
+        assert_eq!(why.category.as_deref(), Some("cyber"));
+        assert_eq!(why.explanation.as_deref(), Some("Declined."));
+
+        let r = response(
+            r#"{"content":[{"type":"text","text":"Half"}],"stop_reason":"model_context_window_exceeded"}"#,
+        )
+        .unwrap();
+        assert_eq!(r.finish, Some(Finish::ContextWindow));
+        assert_eq!(r.refusal, None);
+    }
+
+    /// **Pin: a `null` count is none sent, and the thinking is counted
+    /// apart.** A gateway's `"output_tokens": null` reads as 0 rather than
+    /// failing the turn; `output_tokens_details.thinking_tokens` is the
+    /// usage's `reasoning`. **Mutated**: the counter's reader dropped — the
+    /// parse fails, red; the details unread — red at `reasoning`.
+    #[test]
+    fn a_null_count_is_none_sent_and_thinking_is_counted_apart() {
+        let u: WireUsage = serde_json::from_str(
+            r#"{"input_tokens": 12, "output_tokens": null, "cache_read_input_tokens": null}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            (usage(u).input, usage(u).output, usage(u).cached),
+            (12, 0, 0)
+        );
+        let u: WireUsage = serde_json::from_str(
+            r#"{"input_tokens": 12, "output_tokens": 90, "output_tokens_details": {"thinking_tokens": 70}}"#,
+        )
+        .unwrap();
+        assert_eq!((usage(u).output, usage(u).reasoning), (90, 70));
+    }
     use crate::{Message, Tool};
 
     fn json(req: Request) -> serde_json::Value {
@@ -1489,6 +1588,10 @@ mod tests {
         assert_eq!(finish("max_tokens"), Finish::Length);
         assert_eq!(finish("tool_use"), Finish::ToolCalls);
         assert_eq!(finish("refusal"), Finish::ContentFilter);
+        assert_eq!(
+            finish("model_context_window_exceeded"),
+            Finish::ContextWindow
+        );
         // And one nobody has seen yet stays readable.
         assert_eq!(finish("pause_turn"), Finish::Other("pause_turn".into()));
     }

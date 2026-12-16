@@ -312,9 +312,15 @@ impl ChatRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Finish {
     Stop,
+    /// The answer reached its own output limit (`max_tokens`).
     Length,
     ToolCalls,
     ContentFilter,
+    /// **The model's context window was full** (Anthropic's
+    /// `model_context_window_exceeded`): the prompt and the answer together
+    /// reached what the model reads. Not [`Finish::Length`]: raising the
+    /// output limit does not help, a shorter prompt does.
+    ContextWindow,
     Other(String),
 }
 
@@ -327,6 +333,7 @@ impl Finish {
             "length" | "max_tokens" => Finish::Length,
             "tool_calls" | "function_call" => Finish::ToolCalls,
             "content_filter" => Finish::ContentFilter,
+            "context_window" | "model_context_window_exceeded" => Finish::ContextWindow,
             other => Finish::Other(other.to_string()),
         }
     }
@@ -337,8 +344,18 @@ impl Finish {
             Finish::Length => "length",
             Finish::ToolCalls => "tool_calls",
             Finish::ContentFilter => "content_filter",
+            Finish::ContextWindow => "context_window",
             Finish::Other(s) => s,
         }
+    }
+
+    /// **The answer stopped at a limit** — its own ([`Finish::Length`]) or
+    /// the window's ([`Finish::ContextWindow`]) — so the last thing it was
+    /// writing is not known to be whole. A turn that finishes this way hands
+    /// on no tool call: the last one opened may be cut anywhere, and running
+    /// the others alone is not what the model asked for either.
+    pub fn at_limit(&self) -> bool {
+        matches!(self, Finish::Length | Finish::ContextWindow)
     }
 }
 
@@ -379,10 +396,24 @@ impl Usage {
     }
 }
 
+/// **Why the model declined**, when the provider said: Anthropic's
+/// `stop_details` on a `refusal` stop. `category` is the provider's word
+/// (`cyber`, `bio`, `general_harms`…) and `explanation` its sentence; either
+/// may be absent.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Refusal {
+    pub category: Option<String>,
+    pub explanation: Option<String>,
+}
+
 /// A completed chat turn.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChatResponse {
     pub message: Message,
+    /// Why the model declined, on a [`Finish::ContentFilter`] whose provider
+    /// said.
+    pub refusal: Option<Refusal>,
     /// The same calls as `message.tool_calls`, hoisted so the common caller —
     /// "did this turn ask for tools?" — does not reach through the message.
     pub tool_calls: Vec<ToolCall>,
@@ -410,6 +441,9 @@ pub struct ToolCallDelta {
 /// One frame of a streamed turn.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Chunk {
+    /// Why the model declined, on the finish of a turn it declined, when the
+    /// provider said.
+    pub refusal: Option<Refusal>,
     /// Incremental text.
     pub delta: String,
     /// **Incremental reasoning** (solid #3979): what the model thinks, as it
@@ -451,6 +485,13 @@ pub struct Info {
     pub model: String,
     /// The endpoint as configured.
     pub endpoint: String,
+}
+
+/// **A token count, with `null` read as none sent** — 0. A gateway that
+/// answers `"output_tokens": null` has not counted, and a turn that failed
+/// to parse over it would lose the answer for the sake of a counter.
+pub(crate) fn count<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<u32, D::Error> {
+    Ok(<Option<u32> as serde::Deserialize>::deserialize(d)?.unwrap_or(0))
 }
 
 #[cfg(test)]
