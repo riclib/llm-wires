@@ -113,6 +113,13 @@ struct ToolBlock {
     /// The `input_json_delta` fragments, joined. Empty when the tool takes no
     /// arguments — this wire sends no fragments at all for those.
     arguments: String,
+    /// `arguments` is a whole `input` the block opened with, as a gateway
+    /// may send it, and the first fragment replaces it.
+    whole: bool,
+    /// Its `content_block_stop` came: the call is complete, and no
+    /// fragments is a call with no arguments. A call without one at the
+    /// finish was cut, and is never run.
+    stopped: bool,
 }
 
 struct Reader {
@@ -222,13 +229,23 @@ impl Reader {
                     // by a finish, so its length is how many calls this turn
                     // has opened so far.
                     let ordinal = self.blocks.len() as u32;
+                    // The input whole on the start, which some gateways
+                    // send instead of fragments. The native wire opens with
+                    // `{}` and streams the rest, which is no input yet.
+                    let whole = block
+                        .input
+                        .as_ref()
+                        .filter(|i| i.as_object().is_some_and(|o| !o.is_empty()))
+                        .map(|i| i.to_string());
                     self.blocks.insert(
                         event.index,
                         ToolBlock {
                             ordinal,
                             id: block.id,
                             name: block.name,
-                            arguments: String::new(),
+                            whole: whole.is_some(),
+                            arguments: whole.unwrap_or_default(),
+                            stopped: false,
                         },
                     );
                 }
@@ -256,6 +273,9 @@ impl Reader {
                         let Some(block) = self.blocks.get_mut(&event.index) else {
                             return Ok(());
                         };
+                        if std::mem::take(&mut block.whole) {
+                            block.arguments.clear();
+                        }
                         block.arguments.push_str(&delta.partial_json);
                         self.pending.push_back(Chunk {
                             tool_call_delta: Some(ToolCallDelta {
@@ -290,7 +310,11 @@ impl Reader {
             // The block is complete. Nothing is emitted here — the assembled
             // call goes out with the finish, so one wire's callers are the
             // other's.
-            "content_block_stop" => {}
+            "content_block_stop" => {
+                if let Some(block) = self.blocks.get_mut(&event.index) {
+                    block.stopped = true;
+                }
+            }
 
             // The stop reason and the output side of the bill.
             "message_delta" => {
@@ -301,6 +325,29 @@ impl Reader {
                 match reason.filter(|s| !s.is_empty()) {
                     Some(reason) => {
                         self.finished = true;
+                        // **A call whose block never stopped was cut**: its
+                        // arguments are not known to be whole, and no
+                        // fragments is not `{}` until the block says it is
+                        // done. Never handed on to be run.
+                        let open: Vec<&str> = self
+                            .blocks
+                            .values()
+                            .filter(|b| !b.stopped)
+                            .map(|b| {
+                                if b.name.is_empty() {
+                                    "?"
+                                } else {
+                                    b.name.as_str()
+                                }
+                            })
+                            .collect();
+                        if !open.is_empty() {
+                            return Err(Error::stream(format!(
+                                "the turn finished with {} tool call(s) never completed ({})",
+                                open.len(),
+                                open.join(", ")
+                            )));
+                        }
                         // The turn as it came, before its calls are drained.
                         let replay = self.replay();
                         // The only place the blocks are drained, so a caller
@@ -310,7 +357,8 @@ impl Reader {
                             .map(|b| ToolCall {
                                 id: b.id,
                                 name: b.name,
-                                // No fragments at all is a tool that takes no
+                                // No fragments at all, on a block that
+                                // stopped, is a tool that takes no
                                 // arguments, and `{}` is what it was called
                                 // with — not an empty string, which is not
                                 // JSON.
@@ -547,6 +595,10 @@ struct WireBlock {
     /// A `redacted_thinking` block's encrypted body.
     #[serde(default)]
     data: String,
+    /// A `tool_use` block's input as the start carries it: `{}` on the
+    /// native wire, whole on a gateway that sends no fragments.
+    #[serde(default)]
+    input: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -920,10 +972,87 @@ mod tests {
             &[
                 r#"{"type":"content_block_start","index":0,
                    "content_block":{"type":"tool_use","id":"toolu_a","name":"search"}}"#,
+                r#"{"type":"content_block_stop","index":0}"#,
                 r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"}}"#,
             ],
         );
         assert!(r.ended().is_ok());
+    }
+
+    /// **Pin: a call whose block never stopped is not run with `{}`.** A
+    /// tool that takes no arguments sends no fragments, and `{}` is what it
+    /// was called with only once its `content_block_stop` says the block is
+    /// whole; a finish that comes before it is a call cut short, and an
+    /// error, never a call. **Mutated**: the `stopped` check dropped — the
+    /// call goes out with `{}`, red.
+    #[test]
+    fn a_call_cut_before_its_arguments_is_never_run_with_none() {
+        let mut r = reader();
+        r.event(r#"{"type":"content_block_start","index":0,
+               "content_block":{"type":"tool_use","id":"toolu_a","name":"delete_rows","input":{}}}"#)
+        .unwrap();
+        match r.event(r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"}}"#) {
+            Err(Error::Stream { message, .. }) => {
+                assert!(message.contains("never completed"), "{message}");
+                assert!(message.contains("delete_rows"), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(r.pending.iter().all(|c| c.tool_calls.is_empty()));
+
+        // Stopped with no fragments: a call with no arguments, `{}`.
+        let mut r = reader();
+        let out = events(
+            &mut r,
+            &[
+                r#"{"type":"content_block_start","index":0,
+                   "content_block":{"type":"tool_use","id":"toolu_a","name":"now","input":{}}}"#,
+                r#"{"type":"content_block_stop","index":0}"#,
+                r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"}}"#,
+            ],
+        );
+        let calls = &out.iter().find(|c| c.finish.is_some()).unwrap().tool_calls;
+        assert_eq!(calls[0].arguments, "{}");
+    }
+
+    /// **Pin: an input sent whole on the start is the call's arguments**,
+    /// as a gateway that sends no fragments does; and the native wire's
+    /// `{}` opening, followed by fragments, is not doubled. **Mutated**:
+    /// the start's input unread — red at the first.
+    #[test]
+    fn an_input_sent_whole_on_the_start_is_kept() {
+        let mut r = reader();
+        let out = events(
+            &mut r,
+            &[
+                r#"{"type":"content_block_start","index":0,
+                   "content_block":{"type":"tool_use","id":"toolu_a","name":"search","input":{"query":"acme"}}}"#,
+                r#"{"type":"content_block_stop","index":0}"#,
+                r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"}}"#,
+            ],
+        );
+        let calls = &out.iter().find(|c| c.finish.is_some()).unwrap().tool_calls;
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&calls[0].arguments).unwrap(),
+            serde_json::json!({"query": "acme"})
+        );
+
+        let mut r = reader();
+        let out = events(
+            &mut r,
+            &[
+                r#"{"type":"content_block_start","index":0,
+                   "content_block":{"type":"tool_use","id":"toolu_a","name":"search","input":{"query":"x"}}}"#,
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"query\":\"acme\"}"}}"#,
+                r#"{"type":"content_block_stop","index":0}"#,
+                r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"}}"#,
+            ],
+        );
+        let calls = &out.iter().find(|c| c.finish.is_some()).unwrap().tool_calls;
+        assert_eq!(
+            calls[0].arguments, r#"{"query":"acme"}"#,
+            "the fragments replace the start's"
+        );
     }
 
     #[test]
