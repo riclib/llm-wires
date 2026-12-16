@@ -468,6 +468,7 @@ impl Reader {
             (&mut self.usage.output, next.output),
             (&mut self.usage.cached, next.cached),
             (&mut self.usage.cache_creation, next.cache_creation),
+            (&mut self.usage.reasoning, next.reasoning),
         ] {
             if value != 0 {
                 *field = value;

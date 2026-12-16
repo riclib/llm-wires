@@ -453,6 +453,13 @@ pub struct Info {
     pub endpoint: String,
 }
 
+/// **A token count, with `null` read as none sent** — 0. A gateway that
+/// answers `"output_tokens": null` has not counted, and a turn that failed
+/// to parse over it would lose the answer for the sake of a counter.
+pub(crate) fn count<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<u32, D::Error> {
+    Ok(<Option<u32> as serde::Deserialize>::deserialize(d)?.unwrap_or(0))
+}
+
 #[cfg(test)]
 mod tests {
 

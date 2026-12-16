@@ -712,17 +712,26 @@ pub(crate) fn finish(reason: &str) -> Finish {
 
 #[derive(Debug, Default, Clone, Copy, Deserialize)]
 pub(crate) struct WireUsage {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::count")]
     pub(crate) input_tokens: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::count")]
     pub(crate) output_tokens: u32,
     /// A cache HIT, billed at a discount.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::count")]
     pub(crate) cache_read_input_tokens: u32,
     /// A cache WRITE — the first call's price for a cached prefix, billed
     /// above the input rate. This is the wire that has one.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::count")]
     pub(crate) cache_creation_input_tokens: u32,
+    /// The thinking inside `output_tokens`, counted apart.
+    #[serde(default)]
+    pub(crate) output_tokens_details: Option<OutputDetails>,
+}
+
+#[derive(Debug, Default, Clone, Copy, Deserialize)]
+pub(crate) struct OutputDetails {
+    #[serde(default, deserialize_with = "crate::types::count")]
+    pub(crate) thinking_tokens: u32,
 }
 
 /// The one seat for this wire's counters, shared by the blocking and the
@@ -731,22 +740,44 @@ pub(crate) struct WireUsage {
 /// The asymmetry to know, because it is not a bug: here `input` **excludes**
 /// the cached tokens and `cached` is added on top, where the OpenAI wire's
 /// `input` includes them. Each call is billed as reported either way.
-/// `reasoning` stays 0: this wire bundles thinking tokens into
-/// `output_tokens` and does not separate them, and a character-count estimate
-/// would be a number nobody measured.
+/// `reasoning` is `output_tokens_details.thinking_tokens`, the thinking the
+/// model generated, which `output` already includes; 0 when the answer did
+/// not count it apart.
 pub(crate) fn usage(u: WireUsage) -> Usage {
     Usage {
         input: u.input_tokens,
         output: u.output_tokens,
         cached: u.cache_read_input_tokens,
         cache_creation: u.cache_creation_input_tokens,
-        reasoning: 0,
+        reasoning: u.output_tokens_details.map_or(0, |d| d.thinking_tokens),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **Pin: a `null` count is none sent, and the thinking is counted
+    /// apart.** A gateway's `"output_tokens": null` reads as 0 rather than
+    /// failing the turn; `output_tokens_details.thinking_tokens` is the
+    /// usage's `reasoning`. **Mutated**: the counter's reader dropped — the
+    /// parse fails, red; the details unread — red at `reasoning`.
+    #[test]
+    fn a_null_count_is_none_sent_and_thinking_is_counted_apart() {
+        let u: WireUsage = serde_json::from_str(
+            r#"{"input_tokens": 12, "output_tokens": null, "cache_read_input_tokens": null}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            (usage(u).input, usage(u).output, usage(u).cached),
+            (12, 0, 0)
+        );
+        let u: WireUsage = serde_json::from_str(
+            r#"{"input_tokens": 12, "output_tokens": 90, "output_tokens_details": {"thinking_tokens": 70}}"#,
+        )
+        .unwrap();
+        assert_eq!((usage(u).output, usage(u).reasoning), (90, 70));
+    }
     use crate::{Message, Tool};
 
     fn json(req: Request) -> serde_json::Value {

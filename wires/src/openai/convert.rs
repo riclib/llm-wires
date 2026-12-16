@@ -442,9 +442,9 @@ pub(crate) fn response(text: &str) -> Result<ChatResponse> {
 
 #[derive(Debug, Default, Deserialize)]
 pub(crate) struct WireUsage {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::count")]
     prompt_tokens: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::count")]
     completion_tokens: u32,
     #[serde(default)]
     prompt_tokens_details: Option<PromptDetails>,
@@ -454,17 +454,17 @@ pub(crate) struct WireUsage {
 
 #[derive(Debug, Default, Deserialize)]
 struct PromptDetails {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::count")]
     cached_tokens: u32,
     /// OpenRouter's count of tokens written to a Claude's cache (solid #4377);
     /// absent from OpenAI's own answer, which bills no write.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::count")]
     cache_write_tokens: u32,
 }
 
 #[derive(Debug, Default, Deserialize)]
 struct CompletionDetails {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::types::count")]
     reasoning_tokens: u32,
 }
 
@@ -489,6 +489,20 @@ pub(crate) fn usage(u: WireUsage) -> Usage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **Pin: a `null` count is none sent.** **Mutated**: the counter's
+    /// reader dropped — the parse fails, red.
+    #[test]
+    fn a_null_count_is_none_sent() {
+        let u: WireUsage = serde_json::from_str(
+            r#"{"prompt_tokens": 12, "completion_tokens": null,
+                "prompt_tokens_details": {"cached_tokens": null},
+                "completion_tokens_details": {"reasoning_tokens": null}}"#,
+        )
+        .unwrap();
+        let u = usage(u);
+        assert_eq!((u.input, u.output, u.cached, u.reasoning), (12, 0, 0, 0));
+    }
     use crate::{Message, Tool};
 
     fn json(req: Request) -> serde_json::Value {
