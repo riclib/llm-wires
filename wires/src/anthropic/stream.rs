@@ -321,7 +321,10 @@ impl Reader {
                 if let Some(u) = event.usage {
                     self.merge(u);
                 }
-                let reason = event.delta.and_then(|d| d.stop_reason);
+                let (reason, details) = match event.delta {
+                    Some(d) => (d.stop_reason, d.stop_details),
+                    None => (None, None),
+                };
                 match reason.filter(|s| !s.is_empty()) {
                     Some(reason) => {
                         self.finished = true;
@@ -373,6 +376,7 @@ impl Reader {
                             tool_calls: calls,
                             replay,
                             finish: Some(convert::finish(&reason)),
+                            refusal: convert::refusal(details),
                             usage: self.reportable(),
                             ..Chunk::default()
                         });
@@ -617,6 +621,8 @@ struct WireDelta {
     signature: String,
     #[serde(default)]
     stop_reason: Option<String>,
+    #[serde(default)]
+    stop_details: Option<convert::WireStopDetails>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -808,6 +814,23 @@ mod tests {
             r.event(d).unwrap();
         }
         r.pending.drain(..).collect()
+    }
+
+    /// **Pin: a streamed refusal carries why, on its finish.** **Mutated**:
+    /// the delta's details unread — red.
+    #[test]
+    fn a_streamed_refusal_carries_why_on_its_finish() {
+        let mut r = reader();
+        let out = events(
+            &mut r,
+            &[r#"{"type":"message_delta","delta":{"stop_reason":"refusal",
+                 "stop_details":{"type":"refusal","category":"bio","explanation":null}}}"#],
+        );
+        let finish = out.iter().find(|c| c.finish.is_some()).expect("a finish");
+        assert_eq!(finish.finish, Some(Finish::ContentFilter));
+        let why = finish.refusal.as_ref().expect("why");
+        assert_eq!(why.category.as_deref(), Some("bio"));
+        assert_eq!(why.explanation, None);
     }
 
     #[test]

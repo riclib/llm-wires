@@ -174,7 +174,7 @@ pub use openai::model as openai_model;
 pub use tls::agreed as tls_agreed;
 pub use tls::groups as tls_groups;
 pub use types::{
-    ChatRequest, ChatResponse, Chunk, Finish, Info, Message, Replay, Role, Thinking, Tool,
+    ChatRequest, ChatResponse, Chunk, Finish, Info, Message, Refusal, Replay, Role, Thinking, Tool,
     ToolCall, ToolCallDelta, Usage,
 };
 

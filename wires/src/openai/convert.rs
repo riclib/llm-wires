@@ -418,6 +418,7 @@ pub(crate) fn response(text: &str) -> Result<ChatResponse> {
         .collect();
 
     Ok(ChatResponse {
+        refusal: None,
         message: Message {
             role: Role::Assistant,
             content: choice.message.content.unwrap_or_default(),

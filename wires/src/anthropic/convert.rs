@@ -607,7 +607,30 @@ struct Response {
     #[serde(default)]
     stop_reason: Option<String>,
     #[serde(default)]
+    stop_details: Option<WireStopDetails>,
+    #[serde(default)]
     usage: Option<WireUsage>,
+}
+
+/// `stop_details`, on the message or a `message_delta`'s delta: today only
+/// a `refusal`'s category and explanation.
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct WireStopDetails {
+    #[serde(rename = "type", default)]
+    kind: String,
+    #[serde(default)]
+    category: Option<String>,
+    #[serde(default)]
+    explanation: Option<String>,
+}
+
+/// A refusal's details, when the stop said it was one.
+pub(crate) fn refusal(details: Option<WireStopDetails>) -> Option<crate::Refusal> {
+    let d = details.filter(|d| d.kind == "refusal")?;
+    Some(crate::Refusal {
+        category: d.category.filter(|c| !c.is_empty()),
+        explanation: d.explanation.filter(|e| !e.is_empty()),
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -671,6 +694,7 @@ pub(crate) fn response(text: &str) -> Result<ChatResponse> {
     }
 
     Ok(ChatResponse {
+        refusal: refusal(resp.stop_details),
         message: Message {
             role: Role::Assistant,
             content,
@@ -704,6 +728,7 @@ pub(crate) fn finish(reason: &str) -> Finish {
         // The classifiers declined. It is not the model's own `end_turn`, and
         // a caller that re-prompts on `Length` must not re-prompt on this.
         "refusal" => Finish::ContentFilter,
+        "model_context_window_exceeded" => Finish::ContextWindow,
         other => Finish::parse(other),
     }
 }
@@ -756,6 +781,31 @@ pub(crate) fn usage(u: WireUsage) -> Usage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **Pin: a refusal says why, and a full window is its own finish.**
+    /// `stop_details`' category and explanation ride the response; a
+    /// `model_context_window_exceeded` stop is [`Finish::ContextWindow`],
+    /// never [`Finish::Length`] or an unknown. **Mutated**: the details
+    /// unread — red at the category.
+    #[test]
+    fn a_refusal_says_why_and_a_full_window_is_its_own_finish() {
+        let r = response(
+            r#"{"content":[],"stop_reason":"refusal",
+                "stop_details":{"type":"refusal","category":"cyber","explanation":"Declined."}}"#,
+        )
+        .unwrap();
+        assert_eq!(r.finish, Some(Finish::ContentFilter));
+        let why = r.refusal.expect("the refusal's details");
+        assert_eq!(why.category.as_deref(), Some("cyber"));
+        assert_eq!(why.explanation.as_deref(), Some("Declined."));
+
+        let r = response(
+            r#"{"content":[{"type":"text","text":"Half"}],"stop_reason":"model_context_window_exceeded"}"#,
+        )
+        .unwrap();
+        assert_eq!(r.finish, Some(Finish::ContextWindow));
+        assert_eq!(r.refusal, None);
+    }
 
     /// **Pin: a `null` count is none sent, and the thinking is counted
     /// apart.** A gateway's `"output_tokens": null` reads as 0 rather than
@@ -1520,6 +1570,10 @@ mod tests {
         assert_eq!(finish("max_tokens"), Finish::Length);
         assert_eq!(finish("tool_use"), Finish::ToolCalls);
         assert_eq!(finish("refusal"), Finish::ContentFilter);
+        assert_eq!(
+            finish("model_context_window_exceeded"),
+            Finish::ContextWindow
+        );
         // And one nobody has seen yet stays readable.
         assert_eq!(finish("pause_turn"), Finish::Other("pause_turn".into()));
     }
