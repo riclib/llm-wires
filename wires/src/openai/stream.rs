@@ -14,6 +14,10 @@ use crate::{Chunk, ChunkStream, Error, Finish, Result, ToolCall, ToolCallDelta, 
 
 /// The body, framed and mapped.
 pub(crate) fn chunks(resp: reqwest::Response) -> ChunkStream {
+    // The exchange's id, read off the head before the body is: every error
+    // the stream ends in carries it, so a failure row can be quoted to the
+    // provider's support.
+    let id = crate::http::request_id(resp.headers());
     let reader = Reader {
         frames: sse::Frames::new(resp),
         done: false,
@@ -21,56 +25,59 @@ pub(crate) fn chunks(resp: reqwest::Response) -> ChunkStream {
         calls: BTreeMap::new(),
         finished: false,
     };
-    Box::pin(futures_util::stream::unfold(reader, |mut r| async move {
-        loop {
-            if let Some(chunk) = r.pending.pop_front() {
-                return Some((Ok(chunk), r));
-            }
-            if r.done {
-                return None;
-            }
-            match r.frames.next_data().await {
-                // `[DONE]` is this wire's end-of-body marker, and the wire's
-                // to know: SSE has no such thing.
-                Ok(Some(data)) if data != DONE => {
-                    if let Err(e) = r.frame(&data) {
+    Box::pin(futures_util::StreamExt::map(
+        futures_util::stream::unfold(reader, |mut r| async move {
+            loop {
+                if let Some(chunk) = r.pending.pop_front() {
+                    return Some((Ok(chunk), r));
+                }
+                if r.done {
+                    return None;
+                }
+                match r.frames.next_data().await {
+                    // `[DONE]` is this wire's end-of-body marker, and the wire's
+                    // to know: SSE has no such thing.
+                    Ok(Some(data)) if data != DONE => {
+                        if let Err(e) = r.frame(&data) {
+                            r.done = true;
+                            return Some((Err(e), r));
+                        }
+                    }
+                    Ok(Some(_)) => {
+                        r.done = true;
+                        if let Err(e) = r.ended() {
+                            return Some((Err(e), r));
+                        }
+                    }
+                    // **The body closed with no `[DONE]`** (#3983): a turn that
+                    // never said it finished did not. A provider that fails a
+                    // stream may just close it (subq documents exactly that, and
+                    // gateways do the same), so text that stops here is a
+                    // truncated answer, and landing it as whole is the one thing
+                    // the caller cannot detect. A finish frame already seen is a
+                    // finished turn whose `[DONE]` alone went missing.
+                    // **Mutated** (#611): treat it as `[DONE]`, and
+                    // `tests/openai.rs`'s `a_stream_cut_before_it_finished_is_an_error`
+                    // is red.
+                    Ok(None) => {
+                        r.done = true;
+                        let ended = match r.finished {
+                            true => r.ended(),
+                            false => r.cut(),
+                        };
+                        if let Err(e) = ended {
+                            return Some((Err(e), r));
+                        }
+                    }
+                    Err(e) => {
                         r.done = true;
                         return Some((Err(e), r));
                     }
                 }
-                Ok(Some(_)) => {
-                    r.done = true;
-                    if let Err(e) = r.ended() {
-                        return Some((Err(e), r));
-                    }
-                }
-                // **The body closed with no `[DONE]`** (#3983): a turn that
-                // never said it finished did not. A provider that fails a
-                // stream may just close it (subq documents exactly that, and
-                // gateways do the same), so text that stops here is a
-                // truncated answer, and landing it as whole is the one thing
-                // the caller cannot detect. A finish frame already seen is a
-                // finished turn whose `[DONE]` alone went missing.
-                // **Mutated** (#611): treat it as `[DONE]`, and
-                // `tests/openai.rs`'s `a_stream_cut_before_it_finished_is_an_error`
-                // is red.
-                Ok(None) => {
-                    r.done = true;
-                    let ended = match r.finished {
-                        true => r.ended(),
-                        false => r.cut(),
-                    };
-                    if let Err(e) = ended {
-                        return Some((Err(e), r));
-                    }
-                }
-                Err(e) => {
-                    r.done = true;
-                    return Some((Err(e), r));
-                }
             }
-        }
-    }))
+        }),
+        move |r| r.map_err(|e| e.in_request(&id)),
+    ))
 }
 
 /// What this wire says instead of just closing the body.
@@ -102,9 +109,11 @@ impl Reader {
         // and "the provider answered 200: overloaded" reads as a contradiction
         // to whoever is holding the failure row.
         if let Some(err) = frame.error {
-            return Err(Error::Stream {
-                message: err.message,
-            });
+            // The error's own type (`server_error`, `invalid_request_error`)
+            // is what says whether trying again is worth it
+            // ([`Error::retry`]); a frame with only a `code` names it there.
+            let kind = err.kind.or(err.code).filter(|k| !k.is_empty());
+            return Err(Error::stream(err.message).of_kind(kind));
         }
 
         // Read up front, not inside the empty-choices arm: native OpenAI and
@@ -207,17 +216,15 @@ impl Reader {
     /// `[DONE]`, no finish reason. An error, whatever arrived before it.
     fn cut(&mut self) -> Result<()> {
         let calls = std::mem::take(&mut self.calls).len();
-        Err(Error::Stream {
-            message: match calls {
-                0 => "the body ended before the turn finished: no finish reason and no [DONE], \
+        Err(Error::stream(match calls {
+            0 => "the body ended before the turn finished: no finish reason and no [DONE], \
                       so the answer may be cut short"
-                    .to_string(),
-                n => format!(
-                    "the body ended before the turn finished, with {n} tool call(s) still \
+                .to_string(),
+            n => format!(
+                "the body ended before the turn finished, with {n} tool call(s) still \
                      unfinished: no finish reason and no [DONE]"
-                ),
-            },
-        })
+            ),
+        }))
     }
 
     /// What the end of the body means when a tool call was still being built.
@@ -244,13 +251,11 @@ impl Reader {
                 }
             })
             .collect();
-        Err(Error::Stream {
-            message: format!(
-                "the body ended mid tool call, with {} still unfinished ({})",
-                names.len(),
-                names.join(", ")
-            ),
-        })
+        Err(Error::stream(format!(
+            "the body ended mid tool call, with {} still unfinished ({})",
+            names.len(),
+            names.join(", ")
+        )))
     }
 }
 
@@ -270,6 +275,22 @@ struct WireChunk {
 struct WireError {
     #[serde(default)]
     message: String,
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
+    /// A string on OpenAI, a number on some gateways: kept as text either
+    /// way, and never a reason to fail the parse of an error.
+    #[serde(default, deserialize_with = "text_or_number")]
+    code: Option<String>,
+}
+
+fn text_or_number<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    Ok(match Option::<serde_json::Value>::deserialize(d)? {
+        Some(serde_json::Value::String(s)) => Some(s),
+        Some(serde_json::Value::Number(n)) => Some(n.to_string()),
+        _ => None,
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -571,10 +592,10 @@ mod tests {
         match r.frame(r#"{"error":{"message":"The model is overloaded.","code":"server_error"}}"#) {
             // Not `Api { status: 200 }`: "the provider answered 200: the
             // model is overloaded" reads as a contradiction on a failure row.
-            Err(Error::Stream { message }) => {
+            Err(Error::Stream { message, .. }) => {
                 assert_eq!(message, "The model is overloaded.");
                 assert_eq!(
-                    Error::Stream { message }.to_string(),
+                    Error::stream(message).to_string(),
                     "the provider ended the stream: The model is overloaded."
                 );
             }
@@ -595,7 +616,7 @@ mod tests {
                ]},"finish_reason":null}]}"#],
         );
         match r.ended() {
-            Err(Error::Stream { message }) => {
+            Err(Error::Stream { message, .. }) => {
                 assert!(message.contains("ended mid tool call"), "{message}");
                 assert!(message.contains("search"), "{message}");
             }

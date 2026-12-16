@@ -25,6 +25,10 @@ use crate::{Chunk, ChunkStream, Error, Result, ToolCall, ToolCallDelta, Usage, s
 
 /// The body, framed and mapped.
 pub(crate) fn chunks(resp: reqwest::Response) -> ChunkStream {
+    // The exchange's id, read off the head before the body is: every error
+    // the stream ends in carries it, so a failure row can be quoted to the
+    // provider's support.
+    let id = crate::http::request_id(resp.headers());
     let reader = Reader {
         frames: sse::Frames::new(resp),
         done: false,
@@ -36,52 +40,55 @@ pub(crate) fn chunks(resp: reqwest::Response) -> ChunkStream {
         reasoned: false,
         usage: Usage::default(),
     };
-    Box::pin(futures_util::stream::unfold(reader, |mut r| async move {
-        loop {
-            if let Some(chunk) = r.pending.pop_front() {
-                return Some((Ok(chunk), r));
-            }
-            if r.done {
-                return None;
-            }
-            // `message_stop` is the end of the turn: nothing follows it, so
-            // the body is not read again even if the connection stays open.
-            if r.stopped {
-                r.done = true;
-                if let Err(e) = r.ended() {
-                    return Some((Err(e), r));
+    Box::pin(futures_util::StreamExt::map(
+        futures_util::stream::unfold(reader, |mut r| async move {
+            loop {
+                if let Some(chunk) = r.pending.pop_front() {
+                    return Some((Ok(chunk), r));
                 }
-                continue;
-            }
-            match r.frames.next_data().await {
-                Ok(Some(data)) => {
-                    if let Err(e) = r.event(&data) {
+                if r.done {
+                    return None;
+                }
+                // `message_stop` is the end of the turn: nothing follows it, so
+                // the body is not read again even if the connection stays open.
+                if r.stopped {
+                    r.done = true;
+                    if let Err(e) = r.ended() {
+                        return Some((Err(e), r));
+                    }
+                    continue;
+                }
+                match r.frames.next_data().await {
+                    Ok(Some(data)) => {
+                        if let Err(e) = r.event(&data) {
+                            r.done = true;
+                            return Some((Err(e), r));
+                        }
+                    }
+                    Ok(None) => {
+                        r.done = true;
+                        // A body that closed before the turn said it finished,
+                        // with neither a stop reason nor `message_stop`, may be
+                        // cut short anywhere, text included: the OpenAI wire's
+                        // rule. One that did say so and lost only its last
+                        // event is a finished turn.
+                        let ended = match r.finished || r.stopped {
+                            true => r.ended(),
+                            false => r.cut(),
+                        };
+                        if let Err(e) = ended {
+                            return Some((Err(e), r));
+                        }
+                    }
+                    Err(e) => {
                         r.done = true;
                         return Some((Err(e), r));
                     }
                 }
-                Ok(None) => {
-                    r.done = true;
-                    // A body that closed before the turn said it finished,
-                    // with neither a stop reason nor `message_stop`, may be
-                    // cut short anywhere, text included: the OpenAI wire's
-                    // rule. One that did say so and lost only its last
-                    // event is a finished turn.
-                    let ended = match r.finished || r.stopped {
-                        true => r.ended(),
-                        false => r.cut(),
-                    };
-                    if let Err(e) = ended {
-                        return Some((Err(e), r));
-                    }
-                }
-                Err(e) => {
-                    r.done = true;
-                    return Some((Err(e), r));
-                }
             }
-        }
-    }))
+        }),
+        move |r| r.map_err(|e| e.in_request(&id)),
+    ))
 }
 
 /// A content block other than a tool call, assembling (solid #3979). Kept
@@ -148,13 +155,18 @@ impl Reader {
             // arm the turn ends in a clean EOF with no answer and nothing to
             // explain it.
             "error" => {
-                return Err(Error::Stream {
-                    message: event
-                        .error
-                        .map(|e| e.message)
-                        .filter(|m| !m.is_empty())
-                        .unwrap_or_else(|| "the provider sent an error event".into()),
-                });
+                let (message, kind) = match event.error {
+                    Some(e) => (e.message, e.kind.filter(|k| !k.is_empty())),
+                    None => (String::new(), None),
+                };
+                let message = match message.is_empty() {
+                    true => "the provider sent an error event".to_string(),
+                    false => message,
+                };
+                // Its type (`overloaded_error`, `invalid_request_error`) is
+                // what says whether trying again is worth it
+                // ([`Error::retry`]).
+                return Err(Error::stream(message).of_kind(kind));
             }
 
             // The input side of the bill, before any output exists. Emitted
@@ -436,17 +448,15 @@ impl Reader {
     /// text that stops there is not known to be the whole answer.
     fn cut(&mut self) -> Result<()> {
         let calls = std::mem::take(&mut self.blocks).len();
-        Err(Error::Stream {
-            message: match calls {
-                0 => "the body ended before the turn finished: no stop reason and no \
+        Err(Error::stream(match calls {
+            0 => "the body ended before the turn finished: no stop reason and no \
                       message_stop, so the answer may be cut short"
-                    .to_string(),
-                n => format!(
-                    "the body ended before the turn finished, with {n} tool call(s) still \
+                .to_string(),
+            n => format!(
+                "the body ended before the turn finished, with {n} tool call(s) still \
                      unfinished: no stop reason and no message_stop"
-                ),
-            },
-        })
+            ),
+        }))
     }
 
     /// What the end of the body means when a tool call was still open.
@@ -471,13 +481,11 @@ impl Reader {
                 }
             })
             .collect();
-        Err(Error::Stream {
-            message: format!(
-                "the body ended mid tool call, with {} still unfinished ({})",
-                names.len(),
-                names.join(", ")
-            ),
-        })
+        Err(Error::stream(format!(
+            "the body ended mid tool call, with {} still unfinished ({})",
+            names.len(),
+            names.join(", ")
+        )))
     }
 }
 
@@ -562,6 +570,8 @@ struct WireDelta {
 struct WireError {
     #[serde(default)]
     message: String,
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
 }
 
 #[cfg(test)]
@@ -877,7 +887,7 @@ mod tests {
         match r
             .event(r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#)
         {
-            Err(Error::Stream { message }) => assert_eq!(message, "Overloaded"),
+            Err(Error::Stream { message, .. }) => assert_eq!(message, "Overloaded"),
             other => panic!("{other:?}"),
         }
     }
@@ -895,7 +905,7 @@ mod tests {
             ],
         );
         match r.ended() {
-            Err(Error::Stream { message }) => {
+            Err(Error::Stream { message, .. }) => {
                 assert!(message.contains("ended mid tool call"), "{message}");
                 assert!(message.contains("search"), "{message}");
             }

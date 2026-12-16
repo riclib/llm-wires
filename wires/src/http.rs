@@ -113,6 +113,7 @@ pub(crate) async fn get_json(
     }
     let request_id = request_id(resp.headers());
     let retry_after = retry_after(resp.headers());
+    let should_retry = should_retry(resp.headers());
     let text = resp.text().await.unwrap_or_default();
     Err(Error::Api {
         status: status.as_u16(),
@@ -120,6 +121,7 @@ pub(crate) async fn get_json(
         code: api_code(&text),
         request_id,
         retry_after,
+        should_retry,
     })
 }
 
@@ -159,6 +161,7 @@ pub(crate) async fn post_json_with<B: Serialize + ?Sized>(
     }
     let request_id = request_id(resp.headers());
     let retry_after = retry_after(resp.headers());
+    let should_retry = should_retry(resp.headers());
     let text = resp.text().await.unwrap_or_default();
     Err(Error::Api {
         status: status.as_u16(),
@@ -166,6 +169,7 @@ pub(crate) async fn post_json_with<B: Serialize + ?Sized>(
         code: api_code(&text),
         request_id,
         retry_after,
+        should_retry,
     })
 }
 
@@ -195,7 +199,7 @@ fn redirected(resp: &reqwest::Response) -> Option<Error> {
 /// Cloudflare has no request id of its own and `cf-ray` is what its support
 /// asks for, so it is last: behind a Cloudflare-fronted provider that has
 /// its own, the provider's wins.
-fn request_id(headers: &HeaderMap) -> Option<String> {
+pub(crate) fn request_id(headers: &HeaderMap) -> Option<String> {
     [
         "x-typesafe-request-id",
         "request-id",
@@ -208,6 +212,17 @@ fn request_id(headers: &HeaderMap) -> Option<String> {
     .and_then(|v| v.to_str().ok())
     .filter(|s| !s.is_empty())
     .map(str::to_string)
+}
+
+/// The provider's own word on whether to try again: `x-should-retry`,
+/// `true` or `false`, as Anthropic's and OpenAI's own SDKs read it. Any
+/// other value is no word.
+fn should_retry(headers: &HeaderMap) -> Option<bool> {
+    match headers.get("x-should-retry")?.to_str().ok()?.trim() {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
 }
 
 /// A 429's hint, the way TypeSafe's SDK reads it: `retry-after-ms` first,

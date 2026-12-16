@@ -111,6 +111,9 @@ pub enum Error {
     ///
     /// `non_exhaustive`, so that the next thing a refusal carries is a field
     /// and not a breaking release: match it with `..`.
+    ///
+    /// `should_retry` is the provider's own `x-should-retry`, when it sent
+    /// one: what [`Error::retry`] reads before the status.
     #[error("the provider answered {status}{}: {message}{}", code_tag(.code), tag(.request_id))]
     #[non_exhaustive]
     Api {
@@ -119,6 +122,7 @@ pub enum Error {
         code: Option<String>,
         request_id: Option<String>,
         retry_after: Option<Duration>,
+        should_retry: Option<bool>,
     },
 
     /// **The provider answered with a redirect, which this crate does not
@@ -136,8 +140,19 @@ pub enum Error {
     /// stopped with a tool call half built. Its own variant and not an
     /// [`Error::Api`] with a made-up status, because there was no status —
     /// the head said 200 and the body changed its mind.
-    #[error("the provider ended the stream: {message}")]
-    Stream { message: String },
+    ///
+    /// `kind` is the error's own type when the provider sent one
+    /// (`overloaded_error`, `invalid_request_error`, `server_error`): what
+    /// [`Error::retry`] reads. `None` for a body that broke off with no error
+    /// of its own. `request_id` is the exchange's, from the response's head.
+    /// `non_exhaustive`: build one with [`Error::stream`].
+    #[error("the provider ended the stream: {message}{}{}", kind_tag(.kind), tag(.request_id))]
+    #[non_exhaustive]
+    Stream {
+        message: String,
+        kind: Option<String>,
+        request_id: Option<String>,
+    },
 
     /// A 200 in which the model declined to decide one or more questions:
     /// OpenAI's Decisions API answers each with `{"type": "refusal"}` while
@@ -167,11 +182,44 @@ fn tag(request_id: &Option<String>) -> String {
         .map_or_else(String::new, |id| format!(" (request {id})"))
 }
 
+/// ` (overloaded_error)` after a stream's message when the provider named
+/// the error's type.
+fn kind_tag(kind: &Option<String>) -> String {
+    kind.as_deref()
+        .map_or_else(String::new, |k| format!(" ({k})"))
+}
+
 /// ` STATE_TRUNCATED` after the status when the provider named a code.
 fn code_tag(code: &Option<String>) -> String {
     code.as_deref()
         .map_or_else(String::new, |c| format!(" {c}"))
 }
+
+/// **Whether a failure is worth trying again, and how long to wait first**
+/// ([`Error::retry`]). This crate never retries: the caller decides how
+/// often and how long, and this is what it decides from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Retry {
+    /// The same request may well be answered: a busy or failing provider, a
+    /// body that broke off, a socket that died. `false` is a request that
+    /// will be refused again as it is: a bad key, a bad request, a redirect.
+    pub worth: bool,
+    /// How long the provider asked to be left alone, when it said.
+    pub after: Option<Duration>,
+}
+
+/// The error types a provider sends mid-stream for a failure on its side,
+/// which the same request may get past. Any other named type is the
+/// request's own, and an unknown one is taken as that too: a loop on a
+/// failure nobody has named is the costlier mistake.
+const PASSING: &[&str] = &[
+    "overloaded_error",
+    "api_error",
+    "rate_limit_error",
+    "server_error",
+    "timeout_error",
+];
 
 impl Error {
     /// The provider's code for a refusal, when it gave one; `None` for every
@@ -181,6 +229,67 @@ impl Error {
             Error::Api { code, .. } => code.as_deref(),
             _ => None,
         }
+    }
+
+    /// **Whether trying again is worth it, and after how long.** In order:
+    ///
+    /// - the provider's `x-should-retry`, when it sent one;
+    /// - else the status: 408, 409, 429 and 5xx are worth it; every other
+    ///   (400, 401, 403, 404, 422…) is not;
+    /// - an error mid-stream by its type: a provider's own failure
+    ///   (`overloaded_error`, `api_error`, `rate_limit_error`,
+    ///   `server_error`, `timeout_error`) is worth it, any other is not; a
+    ///   body that broke off with no error of its own is worth it;
+    /// - a socket or a timeout is worth it;
+    /// - everything else is the request's or the card's, and is not: a
+    ///   missing key, a bad header, a redirect, a reply that does not parse.
+    ///
+    /// `after` is a 429's or 503's `retry-after`, when it came.
+    pub fn retry(&self) -> Retry {
+        let (worth, after) = match self {
+            Error::Api {
+                status,
+                should_retry,
+                retry_after,
+                ..
+            } => (
+                should_retry.unwrap_or(matches!(*status, 408 | 409 | 429 | 500..=599)),
+                *retry_after,
+            ),
+            Error::Stream { kind, .. } => {
+                (kind.as_deref().is_none_or(|k| PASSING.contains(&k)), None)
+            }
+            Error::Http(e) => (!e.is_builder() && !e.is_redirect(), None),
+            _ => (false, None),
+        };
+        Retry { worth, after }
+    }
+
+    /// A stream's failure, with no type and no request id yet.
+    pub fn stream(message: impl Into<String>) -> Error {
+        Error::Stream {
+            message: message.into(),
+            kind: None,
+            request_id: None,
+        }
+    }
+
+    /// The same failure, with the error type the provider named.
+    pub(crate) fn of_kind(mut self, named: Option<String>) -> Error {
+        if let Error::Stream { kind, .. } = &mut self {
+            *kind = named;
+        }
+        self
+    }
+
+    /// The same failure, with the exchange's request id when it has none.
+    pub(crate) fn in_request(mut self, id: &Option<String>) -> Error {
+        if let Error::Stream { request_id, .. } = &mut self
+            && request_id.is_none()
+        {
+            *request_id = id.clone();
+        }
+        self
     }
 }
 

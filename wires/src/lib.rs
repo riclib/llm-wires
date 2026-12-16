@@ -161,7 +161,7 @@ use wire_secret::Secret;
 /// can tell an author the same before a request is made.
 pub use anthropic::model as anthropic_model;
 pub use embedding::{EmbedRequest, EmbedResponse};
-pub use error::{Error, Result};
+pub use error::{Error, Result, Retry};
 pub use extraction::{
     Distribution, DurationUnit, Extracted, Extraction, Fact, Field, FieldType, Interval, Item,
     ListItem, Point, Scale, Span, Step,
